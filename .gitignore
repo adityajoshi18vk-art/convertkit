@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Build & Release outputs (too large for Git; upload to GitHub Releases instead)
+build/
+build_onefile/
+dist/
+dist_release/
+dist_installer/
+*.spec
+
+# Local Windows shortcut (contains machine-specific absolute path)
+ConvertKit.lnk
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+.env*
