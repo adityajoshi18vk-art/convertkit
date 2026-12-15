@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from convertkit import __app_name__, __version__
-from convertkit.config import AppConfig, load_config, save_config
+from convertkit.config import AppConfig, get_config_path, load_config, save_config
 from convertkit.core.registry import (
     ActionSpec,
     get_actions_for_files,
@@ -166,6 +166,9 @@ class MainWindow(QMainWindow):
 
         if initial_files:
             self.add_files(initial_files)
+
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            QTimer.singleShot(250, self._ensure_context_menu_on_first_run)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Prevent abruptly destroying a running background QThread on window close."""
@@ -635,10 +638,29 @@ class MainWindow(QMainWindow):
         else:
             subprocess.Popen(["xdg-open", str(self._last_output_dir)])
 
+    def _menu_opt_out_marker(self) -> Path:
+        return get_config_path().parent / ".menu_opt_out"
+
+    def _ensure_context_menu_on_first_run(self) -> None:
+        """Auto-register the File Explorer right-click menu on first launch of the .exe."""
+        from convertkit.shell.install_menu import install_context_menu, is_context_menu_installed
+
+        if self._menu_opt_out_marker().exists() or is_context_menu_installed():
+            return
+        try:
+            count = install_context_menu()
+            self.status_label.setText(
+                f"Right-click menu added to File Explorer ({count} file types). "
+                "On Windows 11, check 'Show more options'."
+            )
+        except Exception:
+            pass
+
     def _install_context_menu(self) -> None:
         from convertkit.shell.install_menu import install_context_menu
 
         try:
+            self._menu_opt_out_marker().unlink(missing_ok=True)
             count = install_context_menu()
             QMessageBox.information(
                 self,
@@ -655,6 +677,9 @@ class MainWindow(QMainWindow):
 
         try:
             uninstall_context_menu()
+            marker = self._menu_opt_out_marker()
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
             QMessageBox.information(
                 self,
                 "Context Menu Removed",
