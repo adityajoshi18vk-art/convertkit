@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from pypdf import PdfReader
 
 # Ensure package root is importable when launched directly via script path from Explorer.
 _PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
@@ -35,6 +36,7 @@ from convertkit.core.pdf import (
     pdf_to_images,
     pdf_to_pptx,
     remove_pdf_pages,
+    rotate_pdf,
     split_pdf,
     validate_pdf_page_removal,
 )
@@ -43,6 +45,7 @@ from convertkit.core.utils import (
     ConvertKitError,
     InvalidParameterError,
     ProgressCallback,
+    parse_page_ranges,
 )
 
 
@@ -78,6 +81,13 @@ def execute_batch_action(
         page_range = str(merged_params.get("page_range", "")).strip()
         for src in files:
             validate_pdf_page_removal(src, page_range)
+
+    if aid == "pdf-rotate" and str(merged_params.get("rotate_mode", "all")) == "range":
+        range_spec = str(merged_params.get("page_range", "")).strip()
+        for src in files:
+            with src.open("rb") as in_fh:
+                reader = PdfReader(in_fh)
+                parse_page_ranges(range_spec, len(reader.pages))
 
     def _dest_dir(src: Path) -> Path:
         if explicit_out_dir:
@@ -191,9 +201,34 @@ def execute_batch_action(
             details_list.append(pdf_res.details)
 
         elif aid == "pdf-remove-pages":
-            page_range = str(merged_params.get("page_range", ""))
+            page_range = str(merged_params.get("page_range", "")).strip()
             pdf_res = remove_pdf_pages(
                 src,
+                page_range=page_range,
+                output_dir=out_dir,
+                progress_cb=sub_cb,
+            )
+            outputs.extend(pdf_res.output_paths)
+            details_list.append(pdf_res.details)
+
+        elif aid == "pdf-rotate":
+            raw_angle = merged_params.get("angle", 90)
+            if isinstance(raw_angle, (bool, float)):
+                raise InvalidParameterError(
+                    "Rotation angle must be 90, 180, or 270 degrees clockwise."
+                )
+            try:
+                angle = int(raw_angle)
+            except (TypeError, ValueError) as exc:
+                raise InvalidParameterError(
+                    "Rotation angle must be 90, 180, or 270 degrees clockwise."
+                ) from exc
+            rotate_mode = str(merged_params.get("rotate_mode", "all"))
+            page_range = str(merged_params.get("page_range", ""))
+            pdf_res = rotate_pdf(
+                src,
+                angle=angle,
+                mode=rotate_mode,  # type: ignore[arg-type]
                 page_range=page_range,
                 output_dir=out_dir,
                 progress_cb=sub_cb,
@@ -365,6 +400,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dpi", type=int, default=None, help="Render DPI for PDF conversions.")
     parser.add_argument("--image-format", choices=("png", "jpg", "jpeg"), default=None)
     parser.add_argument("--split-mode", choices=("all", "range"), default=None)
+    parser.add_argument("--rotate-mode", choices=("all", "range"), default=None)
+    parser.add_argument(
+        "--angle",
+        type=int,
+        choices=(90, 180, 270),
+        default=None,
+        help="Clockwise rotation angle in degrees for pdf-rotate.",
+    )
     parser.add_argument("--pages", type=str, default=None, help="1-based page range (e.g. '1-3,5').")
     parser.add_argument("--separate-ranges", action="store_true")
     parser.add_argument("--pptx-mode", choices=("image", "text"), default=None)
@@ -403,9 +446,14 @@ def _extract_cli_params(args: argparse.Namespace) -> dict[str, Any]:
         params["image_format"] = args.image_format
     if args.split_mode is not None:
         params["split_mode"] = args.split_mode
+    if args.rotate_mode is not None:
+        params["rotate_mode"] = args.rotate_mode
+    if args.angle is not None:
+        params["angle"] = args.angle
     if args.pages is not None:
         params["page_range"] = args.pages
         params.setdefault("split_mode", "range")
+        params.setdefault("rotate_mode", "range")
     if args.separate_ranges:
         params["combine_range"] = False
     if args.pptx_mode is not None:
@@ -431,6 +479,12 @@ def _needs_interactive_input(action_id: str, cli_params: dict[str, Any]) -> bool
         return "split_mode" not in cli_params and "page_range" not in cli_params
     if aid == "pdf-remove-pages":
         return "page_range" not in cli_params
+    if aid == "pdf-rotate":
+        if "angle" not in cli_params:
+            return True
+        return cli_params.get("rotate_mode") == "range" and not str(
+            cli_params.get("page_range", "")
+        ).strip()
     if aid == "pdf-to-pptx":
         return "pptx_mode" not in cli_params
     return False

@@ -1,4 +1,4 @@
-"""Offline PDF conversion, merging, splitting, page removal, compression, and Office export."""
+"""Offline PDF conversion, merging, splitting, page removal, rotation, compression, and Office export."""
 
 from __future__ import annotations
 
@@ -32,7 +32,9 @@ from convertkit.core.utils import (
 PDF_EXTENSIONS: tuple[str, ...] = (".pdf",)
 PptxMode = Literal["image", "text"]
 SplitMode = Literal["all", "range"]
+RotateMode = Literal["all", "range"]
 
+_VALID_ROTATE_ANGLES: tuple[int, ...] = (90, 180, 270)
 _MAX_PPTX_INCHES = 56.0
 
 
@@ -315,36 +317,110 @@ def split_pdf(
 
 
 def validate_pdf_page_removal(input_path: str | Path, page_range: str) -> None:
-    """Validate a page-removal range against a PDF without creating an output file."""
-    src = _ensure_pdf(input_path)
-    try:
-        with src.open("rb") as in_fh:
-            reader = PdfReader(in_fh)
-            total_pages = len(reader.pages)
-            if total_pages == 0:
-                raise ConvertKitError("PDF contains no pages.")
+   """Validate a page-removal range against a PDF without creating an output file."""
+   src = _ensure_pdf(input_path)
+   try:
+       with src.open("rb") as in_fh:
+           reader = PdfReader(in_fh)
+           total_pages = len(reader.pages)
+           if total_pages == 0:
+               raise ConvertKitError("PDF contains no pages.")
 
-            groups = parse_page_ranges((page_range or "").strip(), total_pages)
-            remove_indices = {idx for grp in groups for idx in grp}
-            if len(remove_indices) >= total_pages:
-                raise InvalidParameterError(
-                    "Cannot remove all pages from the PDF. At least one page must remain."
-                )
-    except ConvertKitError:
-        raise
-    except Exception as exc:
-        raise ConvertKitError(f"Failed to validate PDF page removal: {exc}") from exc
+           groups = parse_page_ranges((page_range or "").strip(), total_pages)
+           remove_indices = {idx for grp in groups for idx in grp}
+           if len(remove_indices) >= total_pages:
+               raise InvalidParameterError(
+                   "Cannot remove all pages from the PDF. At least one page must remain."
+               )
+   except ConvertKitError:
+       raise
+   except Exception as exc:
+       raise ConvertKitError(f"Failed to validate PDF page removal: {exc}") from exc
 
 
 def remove_pdf_pages(
+   input_path: str | Path,
+   page_range: str,
+   output_dir: Path | None = None,
+   progress_cb: ProgressCallback | None = None,
+) -> PdfOperationResult:
+   """Remove selected 1-based pages and save the remaining pages to a new PDF."""
+   validate_pdf_page_removal(input_path, page_range)
+   src = _ensure_pdf(input_path)
+   range_spec = (page_range or "").strip()
+
+   writer = PdfWriter()
+   try:
+       with src.open("rb") as in_fh:
+           reader = PdfReader(in_fh)
+           total_pages = len(reader.pages)
+           groups = parse_page_ranges(range_spec, total_pages)
+           remove_indices = {idx for grp in groups for idx in grp}
+           keep_indices = [idx for idx in range(total_pages) if idx not in remove_indices]
+
+           if reader.metadata:
+               meta = {
+                   k: str(v)
+                   for k, v in reader.metadata.items()
+                   if isinstance(k, str) and v is not None and k != "/Producer"
+               }
+               if meta:
+                   writer.add_metadata(meta)
+
+           for step, page_idx in enumerate(keep_indices, start=1):
+               _notify(
+                   progress_cb,
+                   step - 1,
+                   len(keep_indices),
+                   f"Keeping page {page_idx + 1}/{total_pages}...",
+               )
+               writer.add_page(reader.pages[page_idx])
+
+           out_path = unique_output_path(
+               src,
+               suffix="_trimmed",
+               new_ext=".pdf",
+               output_dir=output_dir,
+           )
+           with out_path.open("wb") as out_fh:
+               writer.write(out_fh)
+
+       _notify(
+           progress_cb,
+           len(keep_indices),
+           len(keep_indices),
+           f"Removed {len(remove_indices)} page(s); {len(keep_indices)} remaining.",
+       )
+   except ConvertKitError:
+       raise
+   except Exception as exc:
+       raise ConvertKitError(f"Failed to remove pages from PDF: {exc}") from exc
+   finally:
+       writer.close()
+
+   return PdfOperationResult(
+       output_paths=[out_path],
+       details=f"Removed {len(remove_indices)} page(s) ({len(keep_indices)} remaining)",
+   )
+
+
+def rotate_pdf(
     input_path: str | Path,
-    page_range: str,
+    angle: int = 90,
+    mode: RotateMode = "all",
+    page_range: str = "",
     output_dir: Path | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> PdfOperationResult:
-    """Remove selected 1-based pages from a PDF and save the remaining pages to a new file."""
-    validate_pdf_page_removal(input_path, page_range)
+    """Rotate all or selected 1-based pages of a PDF clockwise by 90, 180, or 270 degrees."""
     src = _ensure_pdf(input_path)
+    if isinstance(angle, bool) or not isinstance(angle, int) or angle not in _VALID_ROTATE_ANGLES:
+        raise InvalidParameterError(
+            "Rotation angle must be 90, 180, or 270 degrees clockwise."
+        )
+    if mode not in ("all", "range"):
+        raise InvalidParameterError(f"Unknown rotate mode '{mode}'. Use 'all' or 'range'.")
+
     range_spec = (page_range or "").strip()
 
     writer = PdfWriter()
@@ -355,14 +431,13 @@ def remove_pdf_pages(
             if total_pages == 0:
                 raise ConvertKitError("PDF contains no pages.")
 
-            groups = parse_page_ranges(range_spec, total_pages)
-            remove_indices = {idx for grp in groups for idx in grp}
-            keep_indices = [idx for idx in range(total_pages) if idx not in remove_indices]
-            if not keep_indices:
-                raise InvalidParameterError(
-                    "Cannot remove all pages from the PDF. At least one page must remain."
-                )
+            if mode == "range":
+                groups = parse_page_ranges(range_spec, total_pages)
+                target_indices = {idx for grp in groups for idx in grp}
+            else:
+                target_indices = set(range(total_pages))
 
+            writer.append(reader)
             if reader.metadata:
                 meta = {
                     k: str(v)
@@ -371,20 +446,26 @@ def remove_pdf_pages(
                 }
                 if meta:
                     writer.add_metadata(meta)
-
-            total_keep = len(keep_indices)
-            for step, page_idx in enumerate(keep_indices, start=1):
-                _notify(
-                    progress_cb,
-                    step - 1,
-                    total_keep,
-                    f"Keeping page {page_idx + 1}/{total_pages}...",
-                )
-                writer.add_page(reader.pages[page_idx])
+            for idx in range(total_pages):
+                if idx in target_indices:
+                    _notify(
+                        progress_cb,
+                        idx,
+                        total_pages,
+                        f"Rotating page {idx + 1}/{total_pages} by {angle}°...",
+                    )
+                    writer.pages[idx].rotate(angle)
+                else:
+                    _notify(
+                        progress_cb,
+                        idx,
+                        total_pages,
+                        f"Keeping page {idx + 1}/{total_pages} unchanged...",
+                    )
 
             out_path = unique_output_path(
                 src,
-                suffix="_trimmed",
+                suffix=f"_rotated_{angle}",
                 new_ext=".pdf",
                 output_dir=output_dir,
             )
@@ -393,20 +474,20 @@ def remove_pdf_pages(
 
         _notify(
             progress_cb,
-            total_keep,
-            total_keep,
-            f"Removed {len(remove_indices)} page(s); {total_keep} remaining.",
+            total_pages,
+            total_pages,
+            f"Rotated {len(target_indices)} page(s) by {angle}°.",
         )
     except ConvertKitError:
         raise
     except Exception as exc:
-        raise ConvertKitError(f"Failed to remove pages from PDF: {exc}") from exc
+        raise ConvertKitError(f"Failed to rotate PDF: {exc}") from exc
     finally:
         writer.close()
 
     return PdfOperationResult(
         output_paths=[out_path],
-        details=f"Removed {len(remove_indices)} page(s) ({len(keep_indices)} remaining)",
+        details=f"Rotated {len(target_indices)}/{total_pages} page(s) by {angle}° clockwise",
     )
 
 

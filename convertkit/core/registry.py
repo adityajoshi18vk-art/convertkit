@@ -190,6 +190,20 @@ def _build_actions() -> list[ActionSpec]:
             menu_order=15,
         ),
         ActionSpec(
+            id="pdf-rotate",
+            label="Rotate PDF...",
+            category="pdf",
+            description="Rotate all pages or selected page ranges by 90°, 180°, or 270° clockwise.",
+            extensions=PDF_EXTENSIONS,
+            needs_dialog=True,
+            default_params={
+                "angle": 90,
+                "rotate_mode": "all",
+                "page_range": "",
+            },
+            menu_order=16,
+        ),
+        ActionSpec(
             id="pdf-remove-pages",
             label="Remove PDF Pages...",
             category="pdf",
@@ -197,7 +211,7 @@ def _build_actions() -> list[ActionSpec]:
             extensions=PDF_EXTENSIONS,
             needs_dialog=True,
             default_params={"page_range": ""},
-            menu_order=16,
+            menu_order=17,
         ),
     ]
 

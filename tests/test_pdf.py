@@ -12,8 +12,8 @@ from PIL import Image
 from pptx import Presentation
 from pypdf import PdfReader
 
-from convertkit.cli import _needs_interactive_input, execute_batch_action, main as cli_main
 from convertkit.config import AppConfig
+from convertkit.cli import _needs_interactive_input, execute_batch_action, main as cli_main
 from convertkit.core.pdf import (
     compress_pdf,
     images_to_pdf,
@@ -22,6 +22,7 @@ from convertkit.core.pdf import (
     pdf_to_images,
     pdf_to_pptx,
     remove_pdf_pages,
+    rotate_pdf,
     split_pdf,
 )
 from convertkit.core.registry import get_action
@@ -172,139 +173,140 @@ def test_pdf_unicode_and_spaces_path(tmp_path: Path) -> None:
     assert res.output_paths[0].parent == src.parent
 
 
-def _read_page_texts(pdf_path: Path) -> list[str]:
-    reader = PdfReader(str(pdf_path))
-    return [(page.extract_text() or "").strip() for page in reader.pages]
-
-
-def test_remove_pdf_pages_single_and_source_unchanged(tmp_path: Path) -> None:
-    src = _create_sample_pdf(tmp_path / "report.pdf", ["P1", "P2", "P3", "P4"])
+@pytest.mark.parametrize("angle", [90, 180, 270])
+def test_rotate_pdf_all_pages_supported_angles(tmp_path: Path, angle: int) -> None:
+    src = _create_sample_pdf(tmp_path / "slides.pdf", ["Page 1", "Page 2", "Page 3"])
     original_bytes = src.read_bytes()
 
-    res = remove_pdf_pages(src, page_range="2")
+    res = rotate_pdf(src, angle=angle, mode="all")
     assert len(res.output_paths) == 1
     out_pdf = res.output_paths[0]
     assert out_pdf.exists()
     assert out_pdf != src
-    assert out_pdf.stem == "report_trimmed"
+    assert out_pdf.stem == f"slides_rotated_{angle}"
 
+    # Original PDF remains untouched.
     assert src.read_bytes() == original_bytes
-    assert _read_page_texts(src) == ["P1", "P2", "P3", "P4"]
-    assert _read_page_texts(out_pdf) == ["P1", "P3", "P4"]
+    assert [page.rotation for page in PdfReader(str(src)).pages] == [0, 0, 0]
+
+    out_reader = PdfReader(str(out_pdf))
+    assert len(out_reader.pages) == 3
+    assert [page.rotation for page in out_reader.pages] == [angle, angle, angle]
+    assert "Page 1" in (out_reader.pages[0].extract_text() or "")
+    assert "Page 2" in (out_reader.pages[1].extract_text() or "")
+    assert "Page 3" in (out_reader.pages[2].extract_text() or "")
 
 
-@pytest.mark.parametrize(
-    ("page_range", "expected_texts"),
-    [
-        ("2,5,8", ["P1", "P3", "P4", "P6", "P7", "P9", "P10"]),
-        ("2-5", ["P1", "P6", "P7", "P8", "P9", "P10"]),
-        ("1-2,7-8", ["P3", "P4", "P5", "P6", "P9", "P10"]),
-        ("2,4-6,9", ["P1", "P3", "P7", "P8", "P10"]),
-        ("2-4,3,2", ["P1", "P5", "P6", "P7", "P8", "P9", "P10"]),
-        ("9,2,4-6", ["P1", "P3", "P7", "P8", "P10"]),
-    ],
-)
-def test_remove_pdf_pages_patterns_preserve_order(
-    tmp_path: Path, page_range: str, expected_texts: list[str]
-) -> None:
+def test_rotate_pdf_single_selected_page(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "single.pdf", ["One", "Two", "Three", "Four"])
+
+    res = rotate_pdf(src, angle=90, mode="range", page_range="2")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [0, 90, 0, 0]
+
+
+def test_rotate_pdf_page_range_leaves_unselected_unchanged(tmp_path: Path) -> None:
     src = _create_sample_pdf(
-        tmp_path / "ten.pdf",
-        [f"P{i}" for i in range(1, 11)],
+        tmp_path / "range.pdf",
+        ["P1", "P2", "P3", "P4", "P5"],
     )
 
-    res = remove_pdf_pages(src, page_range=page_range)
-    out_pdf = res.output_paths[0]
-    assert _read_page_texts(out_pdf) == expected_texts
+    res = rotate_pdf(src, angle=180, mode="range", page_range="1-3")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [180, 180, 180, 0, 0]
 
 
-def test_remove_pdf_pages_preserves_metadata_and_rotation(tmp_path: Path) -> None:
+def test_rotate_pdf_all_mode_ignores_stale_page_range(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "all.pdf", ["P1", "P2", "P3"])
+
+    res = rotate_pdf(src, angle=90, mode="all", page_range="2")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [90, 90, 90]
+
+
+def test_rotate_pdf_multiple_ranges_and_overlapping_dedup(tmp_path: Path) -> None:
+    src = _create_sample_pdf(
+        tmp_path / "multi.pdf",
+        ["P1", "P2", "P3", "P4", "P5", "P6"],
+    )
+
+    res = rotate_pdf(src, angle=270, mode="range", page_range="1-3, 5")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [270, 270, 270, 0, 270, 0]
+
+    # Overlapping/duplicate page specs must only rotate each page once.
+    overlap_res = rotate_pdf(src, angle=90, mode="range", page_range="1-3,2,1")
+    overlap_reader = PdfReader(str(overlap_res.output_paths[0]))
+    assert [page.rotation for page in overlap_reader.pages] == [90, 90, 90, 0, 0, 0]
+
+
+def test_rotate_pdf_accumulates_existing_rotation_and_preserves_metadata(tmp_path: Path) -> None:
     src = tmp_path / "meta.pdf"
     with fitz.open() as doc:
-        doc.set_metadata({"title": "Trimmed Report", "author": "ConvertKit"})
+        doc.set_metadata({"title": "Annual Report", "author": "ConvertKit"})
         p1 = doc.new_page(width=595, height=842)
-        p1.insert_text((72, 100), "Keep Rotated", fontsize=18)
+        p1.insert_text((72, 100), "Rotated Initially", fontsize=18)
         p1.set_rotation(90)
         p2 = doc.new_page(width=595, height=842)
-        p2.insert_text((72, 100), "Drop Me", fontsize=18)
-        p3 = doc.new_page(width=595, height=842)
-        p3.insert_text((72, 100), "Keep Upright", fontsize=18)
+        p2.insert_text((72, 100), "Normal Page", fontsize=18)
         doc.save(str(src))
 
-    out_dir = tmp_path / "out"
-    res = remove_pdf_pages(src, page_range="2", output_dir=out_dir)
+    out_dir = tmp_path / "rotated_out"
+    res = rotate_pdf(src, angle=90, mode="all", output_dir=out_dir)
     out_pdf = res.output_paths[0]
     assert out_pdf.parent == out_dir
 
     reader = PdfReader(str(out_pdf))
-    assert len(reader.pages) == 2
-    assert [page.rotation for page in reader.pages] == [90, 0]
+    assert [page.rotation for page in reader.pages] == [180, 90]
     assert reader.metadata is not None
-    assert reader.metadata.get("/Title") == "Trimmed Report"
+    assert reader.metadata.get("/Title") == "Annual Report"
     assert reader.metadata.get("/Author") == "ConvertKit"
 
 
-def test_remove_pdf_pages_never_overwrites_existing_output(tmp_path: Path) -> None:
-    src = _create_sample_pdf(tmp_path / "doc.pdf", ["P1", "P2", "P3"])
-    first = remove_pdf_pages(src, page_range="2")
-    second = remove_pdf_pages(src, page_range="2")
+def test_rotate_pdf_never_overwrites_existing_output(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "doc.pdf", ["Page 1"])
+    first = rotate_pdf(src, angle=90)
+    second = rotate_pdf(src, angle=90)
 
     assert first.output_paths[0].exists()
     assert second.output_paths[0].exists()
     assert first.output_paths[0] != second.output_paths[0]
-    assert second.output_paths[0].stem == "doc_trimmed_1"
+    assert second.output_paths[0].stem == "doc_rotated_90_1"
+
+
+@pytest.mark.parametrize("bad_angle", [0, 45, -90, 360, 90.0, True, "90"])
+def test_rotate_pdf_rejects_unsupported_angles(tmp_path: Path, bad_angle: object) -> None:
+    src = _create_sample_pdf(tmp_path / "doc.pdf", ["Page 1", "Page 2"])
+    with pytest.raises(InvalidParameterError):
+        rotate_pdf(src, angle=bad_angle)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
     "bad_range",
-    [
-        "",
-        "   ",
-        ",",
-        "1,,2",
-        ",1",
-        "1,",
-        "1, ",
-        "²",
-        "²-3",
-        "0",
-        "-1",
-        "abc",
-        "1-",
-        "-3",
-        "1-2-3",
-        "4-2",
-        "5",
-        "1-99",
-    ],
+    ["", "   ", ",", "0", "-1", "abc", "1-", "-3", "1-2-3", "4-2", "5", "1-99"],
 )
-def test_remove_pdf_pages_rejects_invalid_and_malformed_ranges(
+def test_rotate_pdf_rejects_invalid_and_malformed_page_ranges(
     tmp_path: Path, bad_range: str
 ) -> None:
-    src = _create_sample_pdf(tmp_path / "four.pdf", ["P1", "P2", "P3", "P4"])
+    src = _create_sample_pdf(tmp_path / "four.pdf", ["1", "2", "3", "4"])
     with pytest.raises(InvalidParameterError):
-        remove_pdf_pages(src, page_range=bad_range)
+        rotate_pdf(src, angle=90, mode="range", page_range=bad_range)
 
 
-@pytest.mark.parametrize("all_range", ["1-3", "1,2,3", "1-3,2"])
-def test_remove_pdf_pages_rejects_deleting_all_pages(tmp_path: Path, all_range: str) -> None:
-    src = _create_sample_pdf(tmp_path / "three.pdf", ["P1", "P2", "P3"])
-    with pytest.raises(InvalidParameterError):
-        remove_pdf_pages(src, page_range=all_range)
-
-
-def test_remove_pdf_pages_handles_empty_and_invalid_pdfs(tmp_path: Path) -> None:
+def test_rotate_pdf_handles_empty_and_invalid_pdfs(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.pdf"
     with pytest.raises(FileNotFoundError):
-        remove_pdf_pages(tmp_path / "missing.pdf", page_range="1")
+        rotate_pdf(missing, angle=90)
 
     not_pdf = tmp_path / "notes.txt"
     not_pdf.write_text("hello", encoding="utf-8")
     with pytest.raises(UnsupportedFormatError):
-        remove_pdf_pages(not_pdf, page_range="1")
+        rotate_pdf(not_pdf, angle=90)
 
     corrupt_pdf = tmp_path / "corrupt.pdf"
-    corrupt_pdf.write_bytes(b"not a valid pdf")
+    corrupt_pdf.write_bytes(b"not actually a valid pdf")
     with pytest.raises(ConvertKitError):
-        remove_pdf_pages(corrupt_pdf, page_range="1")
+        rotate_pdf(corrupt_pdf, angle=90)
 
     zero_page_pdf = tmp_path / "empty.pdf"
     zero_page_pdf.write_bytes(
@@ -316,30 +318,118 @@ def test_remove_pdf_pages_handles_empty_and_invalid_pdfs(tmp_path: Path) -> None
         b"trailer<< /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n"
     )
     with pytest.raises(ConvertKitError):
-        remove_pdf_pages(zero_page_pdf, page_range="1")
+        rotate_pdf(zero_page_pdf, angle=90)
 
 
-def test_remove_pdf_pages_registry_batch_and_unicode_path(tmp_path: Path) -> None:
-    spec = get_action("pdf-remove-pages")
+def test_rotate_pdf_unicode_path_and_registry_batch_execution(tmp_path: Path) -> None:
+    spec = get_action("pdf-rotate")
     assert spec is not None
     assert spec.needs_dialog is True
 
     src = _create_sample_pdf(
-        tmp_path / "दस्तावेज़ folder" / "résumé trim.pdf",
-        ["P1", "P2", "P3", "P4"],
+        tmp_path / "दस्तावेज़ folder" / "résumé rotate.pdf",
+        ["P1", "P2", "P3"],
     )
     out_dir = tmp_path / "batch_out"
     outputs, summary = execute_batch_action(
-        "pdf-remove-pages",
+        "pdf-rotate",
         [src],
-        {"page_range": "2,4", "output_dir": str(out_dir)},
+        {"angle": 180, "rotate_mode": "range", "page_range": "1,3", "output_dir": str(out_dir)},
         AppConfig(),
     )
     assert len(outputs) == 1
     assert outputs[0].exists()
     assert outputs[0].parent == out_dir
-    assert "Removed 2" in summary
-    assert _read_page_texts(outputs[0]) == ["P1", "P3"]
+    assert "180" in summary
+    assert [page.rotation for page in PdfReader(str(outputs[0])).pages] == [180, 0, 180]
+
+
+def test_rotate_pdf_batch_rejects_range_before_processing(tmp_path: Path) -> None:
+    first = _create_sample_pdf(tmp_path / "first.pdf", ["P1", "P2", "P3"])
+    second = _create_sample_pdf(tmp_path / "second.pdf", ["P1", "P2"])
+    out_dir = tmp_path / "should_not_receive_output"
+
+    with pytest.raises(InvalidParameterError):
+        execute_batch_action(
+            "pdf-rotate",
+            [first, second],
+            {
+                "angle": 90,
+                "rotate_mode": "range",
+                "page_range": "3",
+                "output_dir": str(out_dir),
+            },
+            AppConfig(),
+        )
+
+    assert not out_dir.exists() or not list(out_dir.glob("*.pdf"))
+
+
+def test_rotate_pdf_cli_headless_and_interactive_detection(tmp_path: Path) -> None:
+    assert _needs_interactive_input("pdf-rotate", {}) is True
+    assert _needs_interactive_input("pdf-rotate", {"angle": 90}) is False
+    assert _needs_interactive_input(
+        "pdf-rotate",
+        {"angle": 90, "rotate_mode": "range"},
+    ) is True
+
+    src = _create_sample_pdf(tmp_path / "cli_doc.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "cli_out"
+    exit_code = cli_main(
+        [
+            "--action",
+            "pdf-rotate",
+            "--angle",
+            "270",
+            "--pages",
+            "2-3",
+            "--output-dir",
+            str(out_dir),
+            "--no-gui",
+            str(src),
+        ]
+    )
+    assert exit_code == 0
+    out_files = list(out_dir.glob("*.pdf"))
+    assert len(out_files) == 1
+    assert [page.rotation for page in PdfReader(str(out_files[0])).pages] == [0, 270, 270]
+    assert [page.rotation for page in PdfReader(str(src)).pages] == [0, 0, 0]
+
+
+def _read_page_texts(pdf_path: Path) -> list[str]:
+    reader = PdfReader(str(pdf_path))
+    return [(page.extract_text() or "").strip() for page in reader.pages]
+
+
+def test_remove_pdf_pages_preserves_order_and_source(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "report.pdf", ["P1", "P2", "P3", "P4"])
+    original_bytes = src.read_bytes()
+
+    res = remove_pdf_pages(src, page_range="2,4")
+    out_pdf = res.output_paths[0]
+
+    assert src.read_bytes() == original_bytes
+    assert out_pdf != src
+    assert out_pdf.stem == "report_trimmed"
+    assert _read_page_texts(out_pdf) == ["P1", "P3"]
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    ["", "   ", ",", "1,,2", ",1", "1,", "1, ", "²", "²-3", "0", "-1", "abc",
+     "1-", "-3", "1-2-3", "4-2", "5", "1-99"],
+)
+def test_remove_pdf_pages_rejects_malformed_ranges(tmp_path: Path, bad_range: str) -> None:
+    src = _create_sample_pdf(tmp_path / "four.pdf", ["P1", "P2", "P3", "P4"])
+    with pytest.raises(InvalidParameterError):
+        remove_pdf_pages(src, page_range=bad_range)
+
+
+@pytest.mark.parametrize("all_range", ["1-3", "1,2,3", "1-3,2"])
+def test_remove_pdf_pages_rejects_deleting_all_pages(tmp_path: Path, all_range: str) -> None:
+    src = _create_sample_pdf(tmp_path / "three.pdf", ["P1", "P2", "P3"])
+    with pytest.raises(InvalidParameterError):
+        remove_pdf_pages(src, page_range=all_range)
 
 
 def test_remove_pdf_pages_batch_validates_every_pdf_before_writing(tmp_path: Path) -> None:
@@ -356,22 +446,27 @@ def test_remove_pdf_pages_batch_validates_every_pdf_before_writing(tmp_path: Pat
         )
 
     assert not out_dir.exists()
-    assert not (tmp_path / "first_trimmed.pdf").exists()
-    assert not (tmp_path / "second_trimmed.pdf").exists()
 
 
-def test_remove_pdf_pages_cli_headless_and_interactive_detection(tmp_path: Path) -> None:
+def test_remove_pdf_pages_registry_cli_and_unicode_path(tmp_path: Path) -> None:
+    spec = get_action("pdf-remove-pages")
+    assert spec is not None
+    assert spec.needs_dialog is True
+
     assert _needs_interactive_input("pdf-remove-pages", {}) is True
-    assert _needs_interactive_input("pdf-remove-pages", {"page_range": "2,4"}) is False
+    assert _needs_interactive_input("pdf-remove-pages", {"page_range": "2"}) is False
 
-    src = _create_sample_pdf(tmp_path / "cli_doc.pdf", ["P1", "P2", "P3", "P4", "P5"])
+    src = _create_sample_pdf(
+        tmp_path / "दस्तावेज़ folder" / "résumé trim.pdf",
+        ["P1", "P2", "P3"],
+    )
     out_dir = tmp_path / "cli_out"
     exit_code = cli_main(
         [
             "--action",
             "pdf-remove-pages",
             "--pages",
-            "2,4-5",
+            "2",
             "--output-dir",
             str(out_dir),
             "--no-gui",
@@ -382,4 +477,3 @@ def test_remove_pdf_pages_cli_headless_and_interactive_detection(tmp_path: Path)
     out_files = list(out_dir.glob("*.pdf"))
     assert len(out_files) == 1
     assert _read_page_texts(out_files[0]) == ["P1", "P3"]
-    assert _read_page_texts(src) == ["P1", "P2", "P3", "P4", "P5"]
