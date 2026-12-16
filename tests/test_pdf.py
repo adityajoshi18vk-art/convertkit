@@ -256,7 +256,26 @@ def test_remove_pdf_pages_never_overwrites_existing_output(tmp_path: Path) -> No
 
 @pytest.mark.parametrize(
     "bad_range",
-    ["", "   ", ",", "0", "-1", "abc", "1-", "-3", "1-2-3", "4-2", "5", "1-99"],
+    [
+        "",
+        "   ",
+        ",",
+        "1,,2",
+        ",1",
+        "1,",
+        "1, ",
+        "²",
+        "²-3",
+        "0",
+        "-1",
+        "abc",
+        "1-",
+        "-3",
+        "1-2-3",
+        "4-2",
+        "5",
+        "1-99",
+    ],
 )
 def test_remove_pdf_pages_rejects_invalid_and_malformed_ranges(
     tmp_path: Path, bad_range: str
@@ -321,6 +340,24 @@ def test_remove_pdf_pages_registry_batch_and_unicode_path(tmp_path: Path) -> Non
     assert outputs[0].parent == out_dir
     assert "Removed 2" in summary
     assert _read_page_texts(outputs[0]) == ["P1", "P3"]
+
+
+def test_remove_pdf_pages_batch_validates_every_pdf_before_writing(tmp_path: Path) -> None:
+    first = _create_sample_pdf(tmp_path / "first.pdf", ["P1", "P2", "P3", "P4"])
+    second = _create_sample_pdf(tmp_path / "second.pdf", ["S1", "S2"])
+    out_dir = tmp_path / "batch_out"
+
+    with pytest.raises(InvalidParameterError):
+        execute_batch_action(
+            "pdf-remove-pages",
+            [first, second],
+            {"page_range": "4", "output_dir": str(out_dir)},
+            AppConfig(),
+        )
+
+    assert not out_dir.exists()
+    assert not (tmp_path / "first_trimmed.pdf").exists()
+    assert not (tmp_path / "second_trimmed.pdf").exists()
 
 
 def test_remove_pdf_pages_cli_headless_and_interactive_detection(tmp_path: Path) -> None:

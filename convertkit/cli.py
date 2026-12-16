@@ -36,6 +36,7 @@ from convertkit.core.pdf import (
     pdf_to_pptx,
     remove_pdf_pages,
     split_pdf,
+    validate_pdf_page_removal,
 )
 from convertkit.core.registry import get_action
 from convertkit.core.utils import (
@@ -72,6 +73,11 @@ def execute_batch_action(
     merged_params.update(params)
 
     explicit_out_dir = merged_params.get("output_dir")
+
+    if aid == "pdf-remove-pages":
+        page_range = str(merged_params.get("page_range", "")).strip()
+        for src in files:
+            validate_pdf_page_removal(src, page_range)
 
     def _dest_dir(src: Path) -> Path:
         if explicit_out_dir:

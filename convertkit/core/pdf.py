@@ -314,6 +314,28 @@ def split_pdf(
         raise ConvertKitError(f"Failed to split PDF: {exc}") from exc
 
 
+def validate_pdf_page_removal(input_path: str | Path, page_range: str) -> None:
+    """Validate a page-removal range against a PDF without creating an output file."""
+    src = _ensure_pdf(input_path)
+    try:
+        with src.open("rb") as in_fh:
+            reader = PdfReader(in_fh)
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise ConvertKitError("PDF contains no pages.")
+
+            groups = parse_page_ranges((page_range or "").strip(), total_pages)
+            remove_indices = {idx for grp in groups for idx in grp}
+            if len(remove_indices) >= total_pages:
+                raise InvalidParameterError(
+                    "Cannot remove all pages from the PDF. At least one page must remain."
+                )
+    except ConvertKitError:
+        raise
+    except Exception as exc:
+        raise ConvertKitError(f"Failed to validate PDF page removal: {exc}") from exc
+
+
 def remove_pdf_pages(
     input_path: str | Path,
     page_range: str,
@@ -321,6 +343,7 @@ def remove_pdf_pages(
     progress_cb: ProgressCallback | None = None,
 ) -> PdfOperationResult:
     """Remove selected 1-based pages from a PDF and save the remaining pages to a new file."""
+    validate_pdf_page_removal(input_path, page_range)
     src = _ensure_pdf(input_path)
     range_spec = (page_range or "").strip()
 
