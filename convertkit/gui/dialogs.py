@@ -416,6 +416,7 @@ class RotatePdfDialog(QDialog):
         self,
         first_pdf: Path | None = None,
         file_count: int = 1,
+        pdf_files: list[Path] | None = None,
         config: AppConfig | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -426,6 +427,7 @@ class RotatePdfDialog(QDialog):
         self._first_pdf = first_pdf
         self._file_count = max(1, file_count)
         self._page_count: int | None = None
+        self._pdf_files = list(pdf_files or ([first_pdf] if first_pdf is not None else []))
 
         layout = QVBoxLayout(self)
 
@@ -517,13 +519,22 @@ class RotatePdfDialog(QDialog):
                 )
                 self.range_input.setFocus()
                 return
-            if self._file_count == 1 and self._page_count is not None:
-                try:
+            try:
+                if self._pdf_files:
+                    for pdf_path in self._pdf_files:
+                        with pdf_path.open("rb") as in_fh:
+                            page_count = len(PdfReader(in_fh).pages)
+                            parse_page_ranges(range_text, page_count)
+                elif self._page_count is not None:
                     parse_page_ranges(range_text, self._page_count)
-                except InvalidParameterError as exc:
-                    QMessageBox.warning(self, "Invalid Page Range", str(exc))
-                    self.range_input.setFocus()
-                    return
+            except InvalidParameterError as exc:
+                QMessageBox.warning(self, "Invalid Page Range", str(exc))
+                self.range_input.setFocus()
+                return
+            except Exception as exc:
+                QMessageBox.warning(self, "Invalid PDF", str(exc))
+                self.range_input.setFocus()
+                return
 
         out_dir_text = self.output_dir_input.text().strip()
         if out_dir_text and Path(out_dir_text).is_file():
@@ -711,6 +722,7 @@ def prompt_params_for_action(
         dlg = RotatePdfDialog(
             first_pdf=first_pdf,
             file_count=len(files),
+            pdf_files=files,
             config=cfg,
             parent=parent,
         )

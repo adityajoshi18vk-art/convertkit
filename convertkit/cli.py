@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from pypdf import PdfReader
 
 # Ensure package root is importable when launched directly via script path from Explorer.
 _PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
@@ -42,6 +43,7 @@ from convertkit.core.utils import (
     ConvertKitError,
     InvalidParameterError,
     ProgressCallback,
+    parse_page_ranges,
 )
 
 
@@ -72,6 +74,13 @@ def execute_batch_action(
     merged_params.update(params)
 
     explicit_out_dir = merged_params.get("output_dir")
+
+    if aid == "pdf-rotate" and str(merged_params.get("rotate_mode", "all")) == "range":
+        range_spec = str(merged_params.get("page_range", "")).strip()
+        for src in files:
+            with src.open("rb") as in_fh:
+                reader = PdfReader(in_fh)
+                parse_page_ranges(range_spec, len(reader.pages))
 
     def _dest_dir(src: Path) -> Path:
         if explicit_out_dir:
@@ -451,7 +460,11 @@ def _needs_interactive_input(action_id: str, cli_params: dict[str, Any]) -> bool
     if aid == "pdf-split":
         return "split_mode" not in cli_params and "page_range" not in cli_params
     if aid == "pdf-rotate":
-        return "angle" not in cli_params
+        if "angle" not in cli_params:
+            return True
+        return cli_params.get("rotate_mode") == "range" and not str(
+            cli_params.get("page_range", "")
+        ).strip()
     if aid == "pdf-to-pptx":
         return "pptx_mode" not in cli_params
     return False

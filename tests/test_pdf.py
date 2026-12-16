@@ -215,6 +215,14 @@ def test_rotate_pdf_page_range_leaves_unselected_unchanged(tmp_path: Path) -> No
     assert [page.rotation for page in out_reader.pages] == [180, 180, 180, 0, 0]
 
 
+def test_rotate_pdf_all_mode_ignores_stale_page_range(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "all.pdf", ["P1", "P2", "P3"])
+
+    res = rotate_pdf(src, angle=90, mode="all", page_range="2")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [90, 90, 90]
+
+
 def test_rotate_pdf_multiple_ranges_and_overlapping_dedup(tmp_path: Path) -> None:
     src = _create_sample_pdf(
         tmp_path / "multi.pdf",
@@ -335,9 +343,34 @@ def test_rotate_pdf_unicode_path_and_registry_batch_execution(tmp_path: Path) ->
     assert [page.rotation for page in PdfReader(str(outputs[0])).pages] == [180, 0, 180]
 
 
+def test_rotate_pdf_batch_rejects_range_before_processing(tmp_path: Path) -> None:
+    first = _create_sample_pdf(tmp_path / "first.pdf", ["P1", "P2", "P3"])
+    second = _create_sample_pdf(tmp_path / "second.pdf", ["P1", "P2"])
+    out_dir = tmp_path / "should_not_receive_output"
+
+    with pytest.raises(InvalidParameterError):
+        execute_batch_action(
+            "pdf-rotate",
+            [first, second],
+            {
+                "angle": 90,
+                "rotate_mode": "range",
+                "page_range": "3",
+                "output_dir": str(out_dir),
+            },
+            AppConfig(),
+        )
+
+    assert not out_dir.exists() or not list(out_dir.glob("*.pdf"))
+
+
 def test_rotate_pdf_cli_headless_and_interactive_detection(tmp_path: Path) -> None:
     assert _needs_interactive_input("pdf-rotate", {}) is True
     assert _needs_interactive_input("pdf-rotate", {"angle": 90}) is False
+    assert _needs_interactive_input(
+        "pdf-rotate",
+        {"angle": 90, "rotate_mode": "range"},
+    ) is True
 
     src = _create_sample_pdf(tmp_path / "cli_doc.pdf", ["P1", "P2", "P3"])
     out_dir = tmp_path / "cli_out"

@@ -343,7 +343,7 @@ def rotate_pdf(
             if total_pages == 0:
                 raise ConvertKitError("PDF contains no pages.")
 
-            if mode == "range" or range_spec:
+            if mode == "range":
                 groups = parse_page_ranges(range_spec, total_pages)
                 target_indices = {idx for grp in groups for idx in grp}
             else:
