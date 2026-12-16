@@ -203,6 +203,16 @@ def _build_actions() -> list[ActionSpec]:
             },
             menu_order=16,
         ),
+        ActionSpec(
+            id="pdf-remove-pages",
+            label="Remove PDF Pages...",
+            category="pdf",
+            description="Delete specific pages or ranges (e.g. 2,4-6) and save a trimmed copy.",
+            extensions=PDF_EXTENSIONS,
+            needs_dialog=True,
+            default_params={"page_range": ""},
+            menu_order=17,
+        ),
     ]
 
     for idx, (preset_key, (preset_label, _w, _h)) in enumerate(RESIZE_PRESETS.items()):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -21,11 +22,17 @@ from convertkit.core.pdf import (
     pdf_to_docx,
     pdf_to_images,
     pdf_to_pptx,
+    remove_pdf_pages,
     rotate_pdf,
     split_pdf,
 )
 from convertkit.core.registry import get_action
-from convertkit.core.utils import ConvertKitError, InvalidParameterError, UnsupportedFormatError
+from convertkit.core.utils import (
+    ConvertKitError,
+    InvalidParameterError,
+    UnsupportedFormatError,
+    parse_page_ranges,
+)
 
 
 def _create_sample_pdf(path: Path, page_texts: list[str]) -> Path:
@@ -393,3 +400,167 @@ def test_rotate_pdf_cli_headless_and_interactive_detection(tmp_path: Path) -> No
     assert len(out_files) == 1
     assert [page.rotation for page in PdfReader(str(out_files[0])).pages] == [0, 270, 270]
     assert [page.rotation for page in PdfReader(str(src)).pages] == [0, 0, 0]
+
+
+def _read_page_texts(pdf_path: Path) -> list[str]:
+    reader = PdfReader(str(pdf_path))
+    return [(page.extract_text() or "").strip() for page in reader.pages]
+
+
+def test_remove_pdf_pages_preserves_order_and_source(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "report.pdf", ["P1", "P2", "P3", "P4"])
+    original_bytes = src.read_bytes()
+
+    res = remove_pdf_pages(src, page_range="2,4")
+    out_pdf = res.output_paths[0]
+
+    assert src.read_bytes() == original_bytes
+    assert out_pdf != src
+    assert out_pdf.stem == "report_trimmed"
+    assert _read_page_texts(out_pdf) == ["P1", "P3"]
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    ["", "   ", ",", "1,,2", ",1", "1,", "1, ", "²", "²-3", "0", "-1", "abc",
+     "1-", "-3", "1-2-3", "4-2", "5", "1-99"],
+)
+def test_remove_pdf_pages_rejects_malformed_ranges(tmp_path: Path, bad_range: str) -> None:
+    src = _create_sample_pdf(tmp_path / "four.pdf", ["P1", "P2", "P3", "P4"])
+    with pytest.raises(InvalidParameterError):
+        remove_pdf_pages(src, page_range=bad_range)
+
+
+@pytest.mark.parametrize("all_range", ["1-3", "1,2,3", "1-3,2"])
+def test_remove_pdf_pages_rejects_deleting_all_pages(tmp_path: Path, all_range: str) -> None:
+    src = _create_sample_pdf(tmp_path / "three.pdf", ["P1", "P2", "P3"])
+    with pytest.raises(InvalidParameterError):
+        remove_pdf_pages(src, page_range=all_range)
+
+
+def test_remove_pdf_pages_batch_validates_every_pdf_before_writing(tmp_path: Path) -> None:
+    first = _create_sample_pdf(tmp_path / "first.pdf", ["P1", "P2", "P3", "P4"])
+    second = _create_sample_pdf(tmp_path / "second.pdf", ["S1", "S2"])
+    out_dir = tmp_path / "batch_out"
+
+    with pytest.raises(InvalidParameterError):
+        execute_batch_action(
+            "pdf-remove-pages",
+            [first, second],
+            {"page_range": "4", "output_dir": str(out_dir)},
+            AppConfig(),
+        )
+
+    assert not out_dir.exists()
+
+
+def test_remove_pdf_pages_registry_cli_and_unicode_path(tmp_path: Path) -> None:
+    spec = get_action("pdf-remove-pages")
+    assert spec is not None
+    assert spec.needs_dialog is True
+
+    assert _needs_interactive_input("pdf-remove-pages", {}) is True
+    assert _needs_interactive_input("pdf-remove-pages", {"page_range": "2"}) is False
+
+    src = _create_sample_pdf(
+        tmp_path / "दस्तावेज़ folder" / "résumé trim.pdf",
+        ["P1", "P2", "P3"],
+    )
+    out_dir = tmp_path / "cli_out"
+    exit_code = cli_main(
+        [
+            "--action",
+            "pdf-remove-pages",
+            "--pages",
+            "2",
+            "--output-dir",
+            str(out_dir),
+            "--no-gui",
+            str(src),
+        ]
+    )
+    assert exit_code == 0
+    out_files = list(out_dir.glob("*.pdf"))
+    assert len(out_files) == 1
+    assert _read_page_texts(out_files[0]) == ["P1", "P3"]
+
+
+def test_remove_pdf_pages_preserves_acroform_fields(tmp_path: Path) -> None:
+    src = tmp_path / "form.pdf"
+    with fitz.open() as doc:
+        first = doc.new_page(width=300, height=300)
+        first.insert_text((50, 50), "Name")
+        widget = first._addWidget(fitz.PDF_WIDGET_TYPE_TEXT, "name1")
+        widget.set_rect(fitz.Rect(50, 60, 200, 90))
+        widget.update()
+        doc.new_page(width=300, height=300)
+        doc.save(str(src))
+
+    res = remove_pdf_pages(src, page_range="2")
+    out_pdf = res.output_paths[0]
+    reader = PdfReader(str(out_pdf))
+
+    fields = reader.get_fields()
+    assert fields is not None
+    assert "name1" in fields
+    assert len(reader.pages) == 1
+
+
+@pytest.mark.parametrize("bad_range", ["1,,2", ",1", "1,", "²", "²-3"])
+def test_shared_page_range_parser_rejects_malformed_ranges(bad_range: str) -> None:
+    with pytest.raises(InvalidParameterError):
+        parse_page_ranges(bad_range, 4)
+
+
+def test_remove_pdf_pages_concurrent_calls_publish_distinct_files(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "concurrent.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(remove_pdf_pages, src, "2", out_dir)
+            for _ in range(2)
+        ]
+        results = [future.result() for future in futures]
+
+    out_paths = [result.output_paths[0] for result in results]
+    assert out_paths[0] != out_paths[1]
+    assert all(path.exists() for path in out_paths)
+
+
+def test_remove_pdf_pages_progress_callback_failure_does_not_publish(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "callback.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    def fail_callback(_current: int, _total: int, _message: str) -> None:
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(ConvertKitError):
+        remove_pdf_pages(
+            src,
+            page_range="2",
+            output_dir=out_dir,
+            progress_cb=fail_callback,
+        )
+
+    assert not any(out_dir.glob("*.pdf"))
+
+
+def test_remove_pdf_pages_batch_final_progress_failure_rolls_back(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "batch.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    def fail_final_callback(_current: int, _total: int, message: str) -> None:
+        if message.startswith("Finished"):
+            raise RuntimeError("batch callback failed")
+
+    with pytest.raises(RuntimeError):
+        execute_batch_action(
+            "pdf-remove-pages",
+            [src],
+            {"page_range": "2", "output_dir": str(out_dir)},
+            AppConfig(),
+            progress_cb=fail_final_callback,
+        )
+
+    assert not any(out_dir.glob("*.pdf"))

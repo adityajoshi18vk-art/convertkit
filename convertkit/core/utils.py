@@ -99,17 +99,35 @@ def parse_page_ranges(spec: str, total_pages: int) -> list[list[int]]:
         raise InvalidParameterError("Page range cannot be empty (example: 1-3,5).")
 
     groups: list[list[int]] = []
-    tokens = [tok.strip() for tok in cleaned.split(",") if tok.strip()]
+    raw_tokens = cleaned.split(",")
+    if any(not token.strip() for token in raw_tokens):
+        raise InvalidParameterError(
+            "Invalid empty page range segment. Use commas only between pages or ranges."
+        )
+
+    tokens = [token.strip() for token in raw_tokens]
     if not tokens:
         raise InvalidParameterError("Page range cannot be empty (example: 1-3,5).")
 
     for token in tokens:
         if "-" in token:
             parts = token.split("-")
-            if len(parts) != 2 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+            if (
+                len(parts) != 2
+                or any(
+                    not part.strip()
+                    or any(character < "0" or character > "9" for character in part.strip())
+                    for part in parts
+                )
+            ):
                 raise InvalidParameterError(f"Invalid page range segment: '{token}'.")
-            start = int(parts[0].strip())
-            end = int(parts[1].strip())
+            try:
+                start = int(parts[0].strip())
+                end = int(parts[1].strip())
+            except (TypeError, ValueError) as exc:
+                raise InvalidParameterError(
+                    f"Invalid page range segment: '{token}'."
+                ) from exc
             if start < 1 or end < 1 or start > total_pages or end > total_pages:
                 raise InvalidParameterError(
                     f"Page range '{token}' is out of bounds (document has {total_pages} pages)."
@@ -120,9 +138,12 @@ def parse_page_ranges(spec: str, total_pages: int) -> list[list[int]]:
                 )
             groups.append(list(range(start - 1, end)))
         else:
-            if not token.isdigit():
+            if any(character < "0" or character > "9" for character in token):
                 raise InvalidParameterError(f"Invalid page number: '{token}'.")
-            page_num = int(token)
+            try:
+                page_num = int(token)
+            except (TypeError, ValueError) as exc:
+                raise InvalidParameterError(f"Invalid page number: '{token}'.") from exc
             if page_num < 1 or page_num > total_pages:
                 raise InvalidParameterError(
                     f"Page {page_num} is out of bounds (document has {total_pages} pages)."

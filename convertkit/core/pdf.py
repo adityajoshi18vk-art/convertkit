@@ -1,10 +1,12 @@
-"""Offline PDF conversion, merging, splitting, rotation, compression, and Office export."""
+"""Offline PDF conversion, merging, splitting, page removal, rotation, compression, and Office export."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
+import os
 from pathlib import Path
+import tempfile
 from typing import Literal, Sequence
 
 import fitz  # PyMuPDF
@@ -314,6 +316,167 @@ def split_pdf(
         raise
     except Exception as exc:
         raise ConvertKitError(f"Failed to split PDF: {exc}") from exc
+
+
+def _parse_pdf_removal_ranges(spec: str, total_pages: int) -> list[list[int]]:
+    """Parse strict 1-based removal ranges using only ASCII decimal digits."""
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        raise InvalidParameterError("Page range cannot be empty (example: 1-3,5).")
+
+    raw_tokens = cleaned.split(",")
+    if any(not token.strip() for token in raw_tokens):
+        raise InvalidParameterError(
+            "Invalid empty page range segment. Use commas only between pages or ranges."
+        )
+
+    for token in (token.strip() for token in raw_tokens):
+        segments = token.split("-") if "-" in token else [token]
+        if any(
+            not segment
+            or any(character < "0" or character > "9" for character in segment)
+            for segment in segments
+        ):
+            raise InvalidParameterError(f"Invalid page range segment: '{token}'.")
+        if len(segments) not in (1, 2):
+            raise InvalidParameterError(f"Invalid page range segment: '{token}'.")
+
+    normalized = ",".join(token.strip() for token in raw_tokens)
+    try:
+        groups = parse_page_ranges(normalized, total_pages)
+    except ValueError as exc:
+        raise InvalidParameterError("Page range contains an invalid numeric value.") from exc
+    return groups
+
+
+def _publish_pdf_atomically(
+    writer: PdfWriter,
+    src: Path,
+    output_dir: Path | None,
+) -> Path:
+    """Write a complete PDF to a temporary file, then publish it with exclusive creation."""
+    target_dir = Path(output_dir) if output_dir is not None else src.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    candidate = unique_output_path(src, suffix="_trimmed", new_ext=".pdf", output_dir=target_dir)
+
+    while True:
+        temp_handle = tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=".convertkit-",
+            suffix=".tmp",
+            dir=target_dir,
+            delete=False,
+        )
+        temp_path = Path(temp_handle.name)
+        try:
+            with temp_handle:
+                writer.write(temp_handle)
+                temp_handle.flush()
+                os.fsync(temp_handle.fileno())
+
+            try:
+                os.link(temp_path, candidate)
+            except FileExistsError:
+                temp_path.unlink(missing_ok=True)
+                candidate = unique_output_path(
+                    src,
+                    suffix="_trimmed",
+                    new_ext=".pdf",
+                    output_dir=target_dir,
+                )
+                continue
+
+            temp_path.unlink(missing_ok=True)
+            return candidate
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+
+def validate_pdf_page_removal(input_path: str | Path, page_range: str) -> None:
+    """Validate a page-removal range against a PDF without creating an output file."""
+    src = _ensure_pdf(input_path)
+    try:
+        with src.open("rb") as in_fh:
+            reader = PdfReader(in_fh)
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise ConvertKitError("PDF contains no pages.")
+
+            groups = _parse_pdf_removal_ranges((page_range or "").strip(), total_pages)
+            remove_indices = {idx for grp in groups for idx in grp}
+            if len(remove_indices) >= total_pages:
+                raise InvalidParameterError(
+                    "Cannot remove all pages from the PDF. At least one page must remain."
+                )
+    except ConvertKitError:
+        raise
+    except Exception as exc:
+        raise ConvertKitError(f"Failed to validate PDF page removal: {exc}") from exc
+
+
+def remove_pdf_pages(
+   input_path: str | Path,
+   page_range: str,
+   output_dir: Path | None = None,
+   progress_cb: ProgressCallback | None = None,
+) -> PdfOperationResult:
+   """Remove selected 1-based pages and save the remaining pages to a new PDF."""
+   validate_pdf_page_removal(input_path, page_range)
+   src = _ensure_pdf(input_path)
+   range_spec = (page_range or "").strip()
+
+   writer = PdfWriter()
+   try:
+       with src.open("rb") as in_fh:
+           reader = PdfReader(in_fh)
+           total_pages = len(reader.pages)
+           groups = _parse_pdf_removal_ranges(range_spec, total_pages)
+           remove_indices = {idx for grp in groups for idx in grp}
+           keep_indices = [idx for idx in range(total_pages) if idx not in remove_indices]
+
+           writer.append(reader, pages=keep_indices)
+
+           if reader.metadata:
+               meta = {
+                   k: str(v)
+                   for k, v in reader.metadata.items()
+                   if isinstance(k, str) and v is not None and k != "/Producer"
+               }
+               if meta:
+                   writer.add_metadata(meta)
+
+           for step, page_idx in enumerate(keep_indices, start=1):
+               _notify(
+                   progress_cb,
+                   step - 1,
+                   len(keep_indices),
+                   f"Keeping page {page_idx + 1}/{total_pages}...",
+               )
+
+           out_path = _publish_pdf_atomically(writer, src, output_dir)
+
+       try:
+           _notify(
+               progress_cb,
+               len(keep_indices),
+               len(keep_indices),
+               f"Removed {len(remove_indices)} page(s); {len(keep_indices)} remaining.",
+           )
+       except Exception as exc:
+           out_path.unlink(missing_ok=True)
+           raise ConvertKitError("Failed to report PDF removal completion.") from exc
+   except ConvertKitError:
+       raise
+   except Exception as exc:
+       raise ConvertKitError(f"Failed to remove pages from PDF: {exc}") from exc
+   finally:
+       writer.close()
+
+   return PdfOperationResult(
+       output_paths=[out_path],
+       details=f"Removed {len(remove_indices)} page(s) ({len(keep_indices)} remaining)",
+   )
 
 
 def rotate_pdf(

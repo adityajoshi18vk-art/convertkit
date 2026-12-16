@@ -35,8 +35,10 @@ from convertkit.core.pdf import (
     pdf_to_docx,
     pdf_to_images,
     pdf_to_pptx,
+    remove_pdf_pages,
     rotate_pdf,
     split_pdf,
+    validate_pdf_page_removal,
 )
 from convertkit.core.registry import get_action
 from convertkit.core.utils import (
@@ -75,6 +77,11 @@ def execute_batch_action(
 
     explicit_out_dir = merged_params.get("output_dir")
 
+    if aid == "pdf-remove-pages":
+        page_range = str(merged_params.get("page_range", "")).strip()
+        for src in files:
+            validate_pdf_page_removal(src, page_range)
+
     if aid == "pdf-rotate" and str(merged_params.get("rotate_mode", "all")) == "range":
         range_spec = str(merged_params.get("page_range", "")).strip()
         for src in files:
@@ -89,9 +96,25 @@ def execute_batch_action(
             return dest
         return resolve_output_dir(src, config)
 
+    if aid == "pdf-remove-pages":
+        for src in files:
+            _dest_dir(src)
+
+    outputs: list[Path] = []
+    details_list: list[str] = []
+
+    def _rollback_removal_outputs() -> None:
+        if aid == "pdf-remove-pages":
+            for committed_path in outputs:
+                committed_path.unlink(missing_ok=True)
+
     def _emit(cur: int, tot: int, msg: str) -> None:
         if progress_cb is not None:
-            progress_cb(cur, tot, msg)
+            try:
+                progress_cb(cur, tot, msg)
+            except Exception:
+                _rollback_removal_outputs()
+                raise
 
     if aid == "img-to-pdf":
         res = images_to_pdf(
@@ -109,8 +132,6 @@ def execute_batch_action(
         )
         return (res.output_paths, res.details)
 
-    outputs: list[Path] = []
-    details_list: list[str] = []
     total = len(files)
 
     for idx, src in enumerate(files, start=1):
@@ -190,6 +211,21 @@ def execute_batch_action(
                 output_dir=out_dir,
                 progress_cb=sub_cb,
             )
+            outputs.extend(pdf_res.output_paths)
+            details_list.append(pdf_res.details)
+
+        elif aid == "pdf-remove-pages":
+            page_range = str(merged_params.get("page_range", "")).strip()
+            try:
+                pdf_res = remove_pdf_pages(
+                    src,
+                    page_range=page_range,
+                    output_dir=out_dir,
+                    progress_cb=sub_cb,
+                )
+            except Exception:
+                _rollback_removal_outputs()
+                raise
             outputs.extend(pdf_res.output_paths)
             details_list.append(pdf_res.details)
 
@@ -459,6 +495,8 @@ def _needs_interactive_input(action_id: str, cli_params: dict[str, Any]) -> bool
         return "image_format" not in cli_params and "dpi" not in cli_params
     if aid == "pdf-split":
         return "split_mode" not in cli_params and "page_range" not in cli_params
+    if aid == "pdf-remove-pages":
+        return "page_range" not in cli_params
     if aid == "pdf-rotate":
         if "angle" not in cli_params:
             return True
