@@ -34,6 +34,7 @@ from convertkit.core.pdf import (
     pdf_to_docx,
     pdf_to_images,
     pdf_to_pptx,
+    remove_pdf_pages,
     split_pdf,
 )
 from convertkit.core.registry import get_action
@@ -177,6 +178,17 @@ def execute_batch_action(
                 mode=split_mode,  # type: ignore[arg-type]
                 page_range=page_range,
                 combine_range=combine_range,
+                output_dir=out_dir,
+                progress_cb=sub_cb,
+            )
+            outputs.extend(pdf_res.output_paths)
+            details_list.append(pdf_res.details)
+
+        elif aid == "pdf-remove-pages":
+            page_range = str(merged_params.get("page_range", ""))
+            pdf_res = remove_pdf_pages(
+                src,
+                page_range=page_range,
                 output_dir=out_dir,
                 progress_cb=sub_cb,
             )
@@ -411,6 +423,8 @@ def _needs_interactive_input(action_id: str, cli_params: dict[str, Any]) -> bool
         return "image_format" not in cli_params and "dpi" not in cli_params
     if aid == "pdf-split":
         return "split_mode" not in cli_params and "page_range" not in cli_params
+    if aid == "pdf-remove-pages":
+        return "page_range" not in cli_params
     if aid == "pdf-to-pptx":
         return "pptx_mode" not in cli_params
     return False

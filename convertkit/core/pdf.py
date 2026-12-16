@@ -1,4 +1,4 @@
-"""Offline PDF conversion, merging, splitting, compression, and Office export."""
+"""Offline PDF conversion, merging, splitting, page removal, compression, and Office export."""
 
 from __future__ import annotations
 
@@ -312,6 +312,79 @@ def split_pdf(
         raise
     except Exception as exc:
         raise ConvertKitError(f"Failed to split PDF: {exc}") from exc
+
+
+def remove_pdf_pages(
+    input_path: str | Path,
+    page_range: str,
+    output_dir: Path | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> PdfOperationResult:
+    """Remove selected 1-based pages from a PDF and save the remaining pages to a new file."""
+    src = _ensure_pdf(input_path)
+    range_spec = (page_range or "").strip()
+
+    writer = PdfWriter()
+    try:
+        with src.open("rb") as in_fh:
+            reader = PdfReader(in_fh)
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise ConvertKitError("PDF contains no pages.")
+
+            groups = parse_page_ranges(range_spec, total_pages)
+            remove_indices = {idx for grp in groups for idx in grp}
+            keep_indices = [idx for idx in range(total_pages) if idx not in remove_indices]
+            if not keep_indices:
+                raise InvalidParameterError(
+                    "Cannot remove all pages from the PDF. At least one page must remain."
+                )
+
+            if reader.metadata:
+                meta = {
+                    k: str(v)
+                    for k, v in reader.metadata.items()
+                    if isinstance(k, str) and v is not None and k != "/Producer"
+                }
+                if meta:
+                    writer.add_metadata(meta)
+
+            total_keep = len(keep_indices)
+            for step, page_idx in enumerate(keep_indices, start=1):
+                _notify(
+                    progress_cb,
+                    step - 1,
+                    total_keep,
+                    f"Keeping page {page_idx + 1}/{total_pages}...",
+                )
+                writer.add_page(reader.pages[page_idx])
+
+            out_path = unique_output_path(
+                src,
+                suffix="_trimmed",
+                new_ext=".pdf",
+                output_dir=output_dir,
+            )
+            with out_path.open("wb") as out_fh:
+                writer.write(out_fh)
+
+        _notify(
+            progress_cb,
+            total_keep,
+            total_keep,
+            f"Removed {len(remove_indices)} page(s); {total_keep} remaining.",
+        )
+    except ConvertKitError:
+        raise
+    except Exception as exc:
+        raise ConvertKitError(f"Failed to remove pages from PDF: {exc}") from exc
+    finally:
+        writer.close()
+
+    return PdfOperationResult(
+        output_paths=[out_path],
+        details=f"Removed {len(remove_indices)} page(s) ({len(keep_indices)} remaining)",
+    )
 
 
 def compress_pdf(
