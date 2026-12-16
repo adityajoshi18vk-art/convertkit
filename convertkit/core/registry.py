@@ -189,6 +189,20 @@ def _build_actions() -> list[ActionSpec]:
             needs_dialog=True,
             menu_order=15,
         ),
+        ActionSpec(
+            id="pdf-rotate",
+            label="Rotate PDF...",
+            category="pdf",
+            description="Rotate all pages or selected page ranges by 90°, 180°, or 270° clockwise.",
+            extensions=PDF_EXTENSIONS,
+            needs_dialog=True,
+            default_params={
+                "angle": 90,
+                "rotate_mode": "all",
+                "page_range": "",
+            },
+            menu_order=16,
+        ),
     ]
 
     for idx, (preset_key, (preset_label, _w, _h)) in enumerate(RESIZE_PRESETS.items()):
