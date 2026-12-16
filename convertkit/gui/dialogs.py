@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -31,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from convertkit.config import AppConfig, load_config
 from convertkit.core.images import RESIZE_PRESETS
-from convertkit.core.utils import ProgressCallback
+from convertkit.core.utils import InvalidParameterError, ProgressCallback, parse_page_ranges
 from convertkit.gui.styles import APP_STYLESHEET, create_app_icon
 
 BatchRunner = Callable[
@@ -408,6 +409,147 @@ class SplitPdfDialog(QDialog):
         }
 
 
+class RotatePdfDialog(QDialog):
+    """Dialog for selecting rotation angle, page range, and output folder for a PDF."""
+
+    def __init__(
+        self,
+        first_pdf: Path | None = None,
+        file_count: int = 1,
+        config: AppConfig | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("ConvertKit — Rotate PDF")
+        self.setWindowIcon(create_app_icon())
+        self.setMinimumWidth(420)
+        self._first_pdf = first_pdf
+        self._file_count = max(1, file_count)
+        self._page_count: int | None = None
+
+        layout = QVBoxLayout(self)
+
+        if first_pdf is not None and first_pdf.exists():
+            try:
+                self._page_count = len(PdfReader(str(first_pdf)).pages)
+                label_text = f"File: {first_pdf.name} ({self._page_count} page(s))"
+                if self._file_count > 1:
+                    label_text += f"  (+{self._file_count - 1} more)"
+                info = QLabel(label_text)
+                info.setStyleSheet("font-weight: 600; color: #334155;")
+                layout.addWidget(info)
+            except Exception:
+                pass
+
+        angle_form = QFormLayout()
+        self.angle_combo = QComboBox()
+        self.angle_combo.addItem("90° clockwise", 90)
+        self.angle_combo.addItem("180°", 180)
+        self.angle_combo.addItem("270° clockwise (90° counter-clockwise)", 270)
+        angle_form.addRow("Rotation angle:", self.angle_combo)
+        layout.addLayout(angle_form)
+
+        self.all_radio = QRadioButton("Rotate all pages")
+        self.range_radio = QRadioButton("Rotate selected pages / range:")
+        self.all_radio.setChecked(True)
+
+        self.range_input = QLineEdit()
+        self.range_input.setPlaceholderText("e.g. 1-3,5,8-10")
+        self.range_input.setEnabled(False)
+        self.range_radio.toggled.connect(self.range_input.setEnabled)
+
+        layout.addWidget(self.all_radio)
+        layout.addWidget(self.range_radio)
+        layout.addWidget(self.range_input)
+
+        out_form = QFormLayout()
+        out_row = QHBoxLayout()
+        custom_default = (
+            config.custom_output_dir.strip()
+            if config is not None and config.output_mode == "custom"
+            else ""
+        )
+        self.output_dir_input = QLineEdit()
+        self.output_dir_input.setPlaceholderText(
+            f"Default: {custom_default}"
+            if custom_default
+            else "Same folder as source PDF (default)"
+        )
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.clicked.connect(self._browse_output_dir)
+        out_row.addWidget(self.output_dir_input, stretch=1)
+        out_row.addWidget(self.browse_btn)
+        out_form.addRow("Output folder:", out_row)
+        layout.addLayout(out_form)
+
+        note = QLabel("Creates a new rotated PDF without modifying the original file.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #64748B; font-size: 12px;")
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_output_dir(self) -> None:
+        start_dir = self.output_dir_input.text().strip() or (
+            str(self._first_pdf.parent) if self._first_pdf is not None else str(Path.home())
+        )
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Choose Output Folder",
+            start_dir,
+        )
+        if chosen:
+            self.output_dir_input.setText(chosen)
+
+    def _validate_and_accept(self) -> None:
+        if self.range_radio.isChecked():
+            range_text = self.range_input.text().strip()
+            if not range_text:
+                QMessageBox.warning(
+                    self,
+                    "Missing Page Range",
+                    "Enter a 1-based page range such as '1-3,5'.",
+                )
+                self.range_input.setFocus()
+                return
+            if self._file_count == 1 and self._page_count is not None:
+                try:
+                    parse_page_ranges(range_text, self._page_count)
+                except InvalidParameterError as exc:
+                    QMessageBox.warning(self, "Invalid Page Range", str(exc))
+                    self.range_input.setFocus()
+                    return
+
+        out_dir_text = self.output_dir_input.text().strip()
+        if out_dir_text and Path(out_dir_text).is_file():
+            QMessageBox.warning(
+                self,
+                "Invalid Output Folder",
+                "The selected output path is a file. Please choose a folder.",
+            )
+            self.output_dir_input.setFocus()
+            return
+
+        self.accept()
+
+    def get_params(self) -> dict[str, Any]:
+        """Return rotation angle, page selection mode, range, and optional output directory."""
+        params: dict[str, Any] = {
+            "angle": int(self.angle_combo.currentData()),
+            "rotate_mode": "all" if self.all_radio.isChecked() else "range",
+            "page_range": "" if self.all_radio.isChecked() else self.range_input.text().strip(),
+        }
+        out_dir = self.output_dir_input.text().strip()
+        if out_dir:
+            params["output_dir"] = out_dir
+        return params
+
+
 class PdfToPptxDialog(QDialog):
     """Dialog for selecting Image mode vs Editable Text mode for PDF -> PPTX."""
 
@@ -562,6 +704,16 @@ def prompt_params_for_action(
     if aid == "pdf-split":
         first_pdf = files[0] if files else None
         dlg = SplitPdfDialog(first_pdf=first_pdf, parent=parent)
+        return dlg.get_params() if dlg.exec() == QDialog.DialogCode.Accepted else None
+
+    if aid == "pdf-rotate":
+        first_pdf = files[0] if files else None
+        dlg = RotatePdfDialog(
+            first_pdf=first_pdf,
+            file_count=len(files),
+            config=cfg,
+            parent=parent,
+        )
         return dlg.get_params() if dlg.exec() == QDialog.DialogCode.Accepted else None
 
     if aid == "pdf-to-pptx":

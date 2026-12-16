@@ -1,4 +1,4 @@
-"""Offline PDF conversion, merging, splitting, compression, and Office export."""
+"""Offline PDF conversion, merging, splitting, rotation, compression, and Office export."""
 
 from __future__ import annotations
 
@@ -32,7 +32,9 @@ from convertkit.core.utils import (
 PDF_EXTENSIONS: tuple[str, ...] = (".pdf",)
 PptxMode = Literal["image", "text"]
 SplitMode = Literal["all", "range"]
+RotateMode = Literal["all", "range"]
 
+_VALID_ROTATE_ANGLES: tuple[int, ...] = (90, 180, 270)
 _MAX_PPTX_INCHES = 56.0
 
 
@@ -312,6 +314,93 @@ def split_pdf(
         raise
     except Exception as exc:
         raise ConvertKitError(f"Failed to split PDF: {exc}") from exc
+
+
+def rotate_pdf(
+    input_path: str | Path,
+    angle: int = 90,
+    mode: RotateMode = "all",
+    page_range: str = "",
+    output_dir: Path | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> PdfOperationResult:
+    """Rotate all or selected 1-based pages of a PDF clockwise by 90, 180, or 270 degrees."""
+    src = _ensure_pdf(input_path)
+    if isinstance(angle, bool) or not isinstance(angle, int) or angle not in _VALID_ROTATE_ANGLES:
+        raise InvalidParameterError(
+            "Rotation angle must be 90, 180, or 270 degrees clockwise."
+        )
+    if mode not in ("all", "range"):
+        raise InvalidParameterError(f"Unknown rotate mode '{mode}'. Use 'all' or 'range'.")
+
+    range_spec = (page_range or "").strip()
+
+    writer = PdfWriter()
+    try:
+        with src.open("rb") as in_fh:
+            reader = PdfReader(in_fh)
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise ConvertKitError("PDF contains no pages.")
+
+            if mode == "range" or range_spec:
+                groups = parse_page_ranges(range_spec, total_pages)
+                target_indices = {idx for grp in groups for idx in grp}
+            else:
+                target_indices = set(range(total_pages))
+
+            writer.append(reader)
+            if reader.metadata:
+                meta = {
+                    k: str(v)
+                    for k, v in reader.metadata.items()
+                    if isinstance(k, str) and v is not None and k != "/Producer"
+                }
+                if meta:
+                    writer.add_metadata(meta)
+            for idx in range(total_pages):
+                if idx in target_indices:
+                    _notify(
+                        progress_cb,
+                        idx,
+                        total_pages,
+                        f"Rotating page {idx + 1}/{total_pages} by {angle}°...",
+                    )
+                    writer.pages[idx].rotate(angle)
+                else:
+                    _notify(
+                        progress_cb,
+                        idx,
+                        total_pages,
+                        f"Keeping page {idx + 1}/{total_pages} unchanged...",
+                    )
+
+            out_path = unique_output_path(
+                src,
+                suffix=f"_rotated_{angle}",
+                new_ext=".pdf",
+                output_dir=output_dir,
+            )
+            with out_path.open("wb") as out_fh:
+                writer.write(out_fh)
+
+        _notify(
+            progress_cb,
+            total_pages,
+            total_pages,
+            f"Rotated {len(target_indices)} page(s) by {angle}°.",
+        )
+    except ConvertKitError:
+        raise
+    except Exception as exc:
+        raise ConvertKitError(f"Failed to rotate PDF: {exc}") from exc
+    finally:
+        writer.close()
+
+    return PdfOperationResult(
+        output_paths=[out_path],
+        details=f"Rotated {len(target_indices)}/{total_pages} page(s) by {angle}° clockwise",
+    )
 
 
 def compress_pdf(

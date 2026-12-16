@@ -12,6 +12,8 @@ from PIL import Image
 from pptx import Presentation
 from pypdf import PdfReader
 
+from convertkit.config import AppConfig
+from convertkit.cli import _needs_interactive_input, execute_batch_action, main as cli_main
 from convertkit.core.pdf import (
     compress_pdf,
     images_to_pdf,
@@ -19,9 +21,11 @@ from convertkit.core.pdf import (
     pdf_to_docx,
     pdf_to_images,
     pdf_to_pptx,
+    rotate_pdf,
     split_pdf,
 )
-from convertkit.core.utils import InvalidParameterError
+from convertkit.core.registry import get_action
+from convertkit.core.utils import ConvertKitError, InvalidParameterError, UnsupportedFormatError
 
 
 def _create_sample_pdf(path: Path, page_texts: list[str]) -> Path:
@@ -166,3 +170,193 @@ def test_pdf_unicode_and_spaces_path(tmp_path: Path) -> None:
     assert len(res.output_paths) == 1
     assert res.output_paths[0].exists()
     assert res.output_paths[0].parent == src.parent
+
+
+@pytest.mark.parametrize("angle", [90, 180, 270])
+def test_rotate_pdf_all_pages_supported_angles(tmp_path: Path, angle: int) -> None:
+    src = _create_sample_pdf(tmp_path / "slides.pdf", ["Page 1", "Page 2", "Page 3"])
+    original_bytes = src.read_bytes()
+
+    res = rotate_pdf(src, angle=angle, mode="all")
+    assert len(res.output_paths) == 1
+    out_pdf = res.output_paths[0]
+    assert out_pdf.exists()
+    assert out_pdf != src
+    assert out_pdf.stem == f"slides_rotated_{angle}"
+
+    # Original PDF remains untouched.
+    assert src.read_bytes() == original_bytes
+    assert [page.rotation for page in PdfReader(str(src)).pages] == [0, 0, 0]
+
+    out_reader = PdfReader(str(out_pdf))
+    assert len(out_reader.pages) == 3
+    assert [page.rotation for page in out_reader.pages] == [angle, angle, angle]
+    assert "Page 1" in (out_reader.pages[0].extract_text() or "")
+    assert "Page 2" in (out_reader.pages[1].extract_text() or "")
+    assert "Page 3" in (out_reader.pages[2].extract_text() or "")
+
+
+def test_rotate_pdf_single_selected_page(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "single.pdf", ["One", "Two", "Three", "Four"])
+
+    res = rotate_pdf(src, angle=90, mode="range", page_range="2")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [0, 90, 0, 0]
+
+
+def test_rotate_pdf_page_range_leaves_unselected_unchanged(tmp_path: Path) -> None:
+    src = _create_sample_pdf(
+        tmp_path / "range.pdf",
+        ["P1", "P2", "P3", "P4", "P5"],
+    )
+
+    res = rotate_pdf(src, angle=180, mode="range", page_range="1-3")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [180, 180, 180, 0, 0]
+
+
+def test_rotate_pdf_multiple_ranges_and_overlapping_dedup(tmp_path: Path) -> None:
+    src = _create_sample_pdf(
+        tmp_path / "multi.pdf",
+        ["P1", "P2", "P3", "P4", "P5", "P6"],
+    )
+
+    res = rotate_pdf(src, angle=270, mode="range", page_range="1-3, 5")
+    out_reader = PdfReader(str(res.output_paths[0]))
+    assert [page.rotation for page in out_reader.pages] == [270, 270, 270, 0, 270, 0]
+
+    # Overlapping/duplicate page specs must only rotate each page once.
+    overlap_res = rotate_pdf(src, angle=90, mode="range", page_range="1-3,2,1")
+    overlap_reader = PdfReader(str(overlap_res.output_paths[0]))
+    assert [page.rotation for page in overlap_reader.pages] == [90, 90, 90, 0, 0, 0]
+
+
+def test_rotate_pdf_accumulates_existing_rotation_and_preserves_metadata(tmp_path: Path) -> None:
+    src = tmp_path / "meta.pdf"
+    with fitz.open() as doc:
+        doc.set_metadata({"title": "Annual Report", "author": "ConvertKit"})
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((72, 100), "Rotated Initially", fontsize=18)
+        p1.set_rotation(90)
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((72, 100), "Normal Page", fontsize=18)
+        doc.save(str(src))
+
+    out_dir = tmp_path / "rotated_out"
+    res = rotate_pdf(src, angle=90, mode="all", output_dir=out_dir)
+    out_pdf = res.output_paths[0]
+    assert out_pdf.parent == out_dir
+
+    reader = PdfReader(str(out_pdf))
+    assert [page.rotation for page in reader.pages] == [180, 90]
+    assert reader.metadata is not None
+    assert reader.metadata.get("/Title") == "Annual Report"
+    assert reader.metadata.get("/Author") == "ConvertKit"
+
+
+def test_rotate_pdf_never_overwrites_existing_output(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "doc.pdf", ["Page 1"])
+    first = rotate_pdf(src, angle=90)
+    second = rotate_pdf(src, angle=90)
+
+    assert first.output_paths[0].exists()
+    assert second.output_paths[0].exists()
+    assert first.output_paths[0] != second.output_paths[0]
+    assert second.output_paths[0].stem == "doc_rotated_90_1"
+
+
+@pytest.mark.parametrize("bad_angle", [0, 45, -90, 360, 90.0, True, "90"])
+def test_rotate_pdf_rejects_unsupported_angles(tmp_path: Path, bad_angle: object) -> None:
+    src = _create_sample_pdf(tmp_path / "doc.pdf", ["Page 1", "Page 2"])
+    with pytest.raises(InvalidParameterError):
+        rotate_pdf(src, angle=bad_angle)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    ["", "   ", ",", "0", "-1", "abc", "1-", "-3", "1-2-3", "4-2", "5", "1-99"],
+)
+def test_rotate_pdf_rejects_invalid_and_malformed_page_ranges(
+    tmp_path: Path, bad_range: str
+) -> None:
+    src = _create_sample_pdf(tmp_path / "four.pdf", ["1", "2", "3", "4"])
+    with pytest.raises(InvalidParameterError):
+        rotate_pdf(src, angle=90, mode="range", page_range=bad_range)
+
+
+def test_rotate_pdf_handles_empty_and_invalid_pdfs(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.pdf"
+    with pytest.raises(FileNotFoundError):
+        rotate_pdf(missing, angle=90)
+
+    not_pdf = tmp_path / "notes.txt"
+    not_pdf.write_text("hello", encoding="utf-8")
+    with pytest.raises(UnsupportedFormatError):
+        rotate_pdf(not_pdf, angle=90)
+
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"not actually a valid pdf")
+    with pytest.raises(ConvertKitError):
+        rotate_pdf(corrupt_pdf, angle=90)
+
+    zero_page_pdf = tmp_path / "empty.pdf"
+    zero_page_pdf.write_bytes(
+        b"%PDF-1.4\n"
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+        b"2 0 obj<< /Type /Pages /Kids [] /Count 0 >>endobj\n"
+        b"xref\n0 3\n0000000000 65535 f \n"
+        b"0000000009 00000 n \n0000000058 00000 n \n"
+        b"trailer<< /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n"
+    )
+    with pytest.raises(ConvertKitError):
+        rotate_pdf(zero_page_pdf, angle=90)
+
+
+def test_rotate_pdf_unicode_path_and_registry_batch_execution(tmp_path: Path) -> None:
+    spec = get_action("pdf-rotate")
+    assert spec is not None
+    assert spec.needs_dialog is True
+
+    src = _create_sample_pdf(
+        tmp_path / "दस्तावेज़ folder" / "résumé rotate.pdf",
+        ["P1", "P2", "P3"],
+    )
+    out_dir = tmp_path / "batch_out"
+    outputs, summary = execute_batch_action(
+        "pdf-rotate",
+        [src],
+        {"angle": 180, "rotate_mode": "range", "page_range": "1,3", "output_dir": str(out_dir)},
+        AppConfig(),
+    )
+    assert len(outputs) == 1
+    assert outputs[0].exists()
+    assert outputs[0].parent == out_dir
+    assert "180" in summary
+    assert [page.rotation for page in PdfReader(str(outputs[0])).pages] == [180, 0, 180]
+
+
+def test_rotate_pdf_cli_headless_and_interactive_detection(tmp_path: Path) -> None:
+    assert _needs_interactive_input("pdf-rotate", {}) is True
+    assert _needs_interactive_input("pdf-rotate", {"angle": 90}) is False
+
+    src = _create_sample_pdf(tmp_path / "cli_doc.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "cli_out"
+    exit_code = cli_main(
+        [
+            "--action",
+            "pdf-rotate",
+            "--angle",
+            "270",
+            "--pages",
+            "2-3",
+            "--output-dir",
+            str(out_dir),
+            "--no-gui",
+            str(src),
+        ]
+    )
+    assert exit_code == 0
+    out_files = list(out_dir.glob("*.pdf"))
+    assert len(out_files) == 1
+    assert [page.rotation for page in PdfReader(str(out_files[0])).pages] == [0, 270, 270]
+    assert [page.rotation for page in PdfReader(str(src)).pages] == [0, 0, 0]
