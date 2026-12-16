@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -26,7 +27,12 @@ from convertkit.core.pdf import (
     split_pdf,
 )
 from convertkit.core.registry import get_action
-from convertkit.core.utils import ConvertKitError, InvalidParameterError, UnsupportedFormatError
+from convertkit.core.utils import (
+    ConvertKitError,
+    InvalidParameterError,
+    UnsupportedFormatError,
+    parse_page_ranges,
+)
 
 
 def _create_sample_pdf(path: Path, page_texts: list[str]) -> Path:
@@ -477,3 +483,84 @@ def test_remove_pdf_pages_registry_cli_and_unicode_path(tmp_path: Path) -> None:
     out_files = list(out_dir.glob("*.pdf"))
     assert len(out_files) == 1
     assert _read_page_texts(out_files[0]) == ["P1", "P3"]
+
+
+def test_remove_pdf_pages_preserves_acroform_fields(tmp_path: Path) -> None:
+    src = tmp_path / "form.pdf"
+    with fitz.open() as doc:
+        first = doc.new_page(width=300, height=300)
+        first.insert_text((50, 50), "Name")
+        widget = first._addWidget(fitz.PDF_WIDGET_TYPE_TEXT, "name1")
+        widget.set_rect(fitz.Rect(50, 60, 200, 90))
+        widget.update()
+        doc.new_page(width=300, height=300)
+        doc.save(str(src))
+
+    res = remove_pdf_pages(src, page_range="2")
+    out_pdf = res.output_paths[0]
+    reader = PdfReader(str(out_pdf))
+
+    fields = reader.get_fields()
+    assert fields is not None
+    assert "name1" in fields
+    assert len(reader.pages) == 1
+
+
+@pytest.mark.parametrize("bad_range", ["1,,2", ",1", "1,", "²", "²-3"])
+def test_shared_page_range_parser_rejects_malformed_ranges(bad_range: str) -> None:
+    with pytest.raises(InvalidParameterError):
+        parse_page_ranges(bad_range, 4)
+
+
+def test_remove_pdf_pages_concurrent_calls_publish_distinct_files(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "concurrent.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(remove_pdf_pages, src, "2", out_dir)
+            for _ in range(2)
+        ]
+        results = [future.result() for future in futures]
+
+    out_paths = [result.output_paths[0] for result in results]
+    assert out_paths[0] != out_paths[1]
+    assert all(path.exists() for path in out_paths)
+
+
+def test_remove_pdf_pages_progress_callback_failure_does_not_publish(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "callback.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    def fail_callback(_current: int, _total: int, _message: str) -> None:
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(ConvertKitError):
+        remove_pdf_pages(
+            src,
+            page_range="2",
+            output_dir=out_dir,
+            progress_cb=fail_callback,
+        )
+
+    assert not any(out_dir.glob("*.pdf"))
+
+
+def test_remove_pdf_pages_batch_final_progress_failure_rolls_back(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "batch.pdf", ["P1", "P2", "P3"])
+    out_dir = tmp_path / "out"
+
+    def fail_final_callback(_current: int, _total: int, message: str) -> None:
+        if message.startswith("Finished"):
+            raise RuntimeError("batch callback failed")
+
+    with pytest.raises(RuntimeError):
+        execute_batch_action(
+            "pdf-remove-pages",
+            [src],
+            {"page_range": "2", "output_dir": str(out_dir)},
+            AppConfig(),
+            progress_cb=fail_final_callback,
+        )
+
+    assert not any(out_dir.glob("*.pdf"))

@@ -96,9 +96,25 @@ def execute_batch_action(
             return dest
         return resolve_output_dir(src, config)
 
+    if aid == "pdf-remove-pages":
+        for src in files:
+            _dest_dir(src)
+
+    outputs: list[Path] = []
+    details_list: list[str] = []
+
+    def _rollback_removal_outputs() -> None:
+        if aid == "pdf-remove-pages":
+            for committed_path in outputs:
+                committed_path.unlink(missing_ok=True)
+
     def _emit(cur: int, tot: int, msg: str) -> None:
         if progress_cb is not None:
-            progress_cb(cur, tot, msg)
+            try:
+                progress_cb(cur, tot, msg)
+            except Exception:
+                _rollback_removal_outputs()
+                raise
 
     if aid == "img-to-pdf":
         res = images_to_pdf(
@@ -116,8 +132,6 @@ def execute_batch_action(
         )
         return (res.output_paths, res.details)
 
-    outputs: list[Path] = []
-    details_list: list[str] = []
     total = len(files)
 
     for idx, src in enumerate(files, start=1):
@@ -202,12 +216,16 @@ def execute_batch_action(
 
         elif aid == "pdf-remove-pages":
             page_range = str(merged_params.get("page_range", "")).strip()
-            pdf_res = remove_pdf_pages(
-                src,
-                page_range=page_range,
-                output_dir=out_dir,
-                progress_cb=sub_cb,
-            )
+            try:
+                pdf_res = remove_pdf_pages(
+                    src,
+                    page_range=page_range,
+                    output_dir=out_dir,
+                    progress_cb=sub_cb,
+                )
+            except Exception:
+                _rollback_removal_outputs()
+                raise
             outputs.extend(pdf_res.output_paths)
             details_list.append(pdf_res.details)
 
