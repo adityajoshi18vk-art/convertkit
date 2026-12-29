@@ -319,45 +319,20 @@ def split_pdf(
 
 
 def _parse_pdf_removal_ranges(spec: str, total_pages: int) -> list[list[int]]:
-    """Parse strict 1-based removal ranges using only ASCII decimal digits."""
-    cleaned = (spec or "").strip()
-    if not cleaned:
-        raise InvalidParameterError("Page range cannot be empty (example: 1-3,5).")
-
-    raw_tokens = cleaned.split(",")
-    if any(not token.strip() for token in raw_tokens):
-        raise InvalidParameterError(
-            "Invalid empty page range segment. Use commas only between pages or ranges."
-        )
-
-    for token in (token.strip() for token in raw_tokens):
-        segments = token.split("-") if "-" in token else [token]
-        if any(
-            not segment
-            or any(character < "0" or character > "9" for character in segment)
-            for segment in segments
-        ):
-            raise InvalidParameterError(f"Invalid page range segment: '{token}'.")
-        if len(segments) not in (1, 2):
-            raise InvalidParameterError(f"Invalid page range segment: '{token}'.")
-
-    normalized = ",".join(token.strip() for token in raw_tokens)
-    try:
-        groups = parse_page_ranges(normalized, total_pages)
-    except ValueError as exc:
-        raise InvalidParameterError("Page range contains an invalid numeric value.") from exc
-    return groups
+    """Parse strict 1-based removal ranges using the shared ASCII-only parser."""
+    return parse_page_ranges((spec or "").strip(), total_pages)
 
 
 def _publish_pdf_atomically(
     writer: PdfWriter,
     src: Path,
     output_dir: Path | None,
+    suffix: str = "_trimmed",
 ) -> Path:
     """Write a complete PDF to a temporary file, then publish it with exclusive creation."""
     target_dir = Path(output_dir) if output_dir is not None else src.parent
     target_dir.mkdir(parents=True, exist_ok=True)
-    candidate = unique_output_path(src, suffix="_trimmed", new_ext=".pdf", output_dir=target_dir)
+    candidate = unique_output_path(src, suffix=suffix, new_ext=".pdf", output_dir=target_dir)
 
     while True:
         temp_handle = tempfile.NamedTemporaryFile(
@@ -380,7 +355,7 @@ def _publish_pdf_atomically(
                 temp_path.unlink(missing_ok=True)
                 candidate = unique_output_path(
                     src,
-                    suffix="_trimmed",
+                    suffix=suffix,
                     new_ext=".pdf",
                     output_dir=target_dir,
                 )
@@ -479,6 +454,35 @@ def remove_pdf_pages(
    )
 
 
+def validate_pdf_rotation(
+    input_path: str | Path,
+    angle: int = 90,
+    mode: RotateMode = "all",
+    page_range: str = "",
+) -> None:
+    """Validate rotation options and page range against a PDF without writing an output file."""
+    src = _ensure_pdf(input_path)
+    if isinstance(angle, bool) or not isinstance(angle, int) or angle not in _VALID_ROTATE_ANGLES:
+        raise InvalidParameterError(
+            "Rotation angle must be 90, 180, or 270 degrees clockwise."
+        )
+    if mode not in ("all", "range"):
+        raise InvalidParameterError(f"Unknown rotate mode '{mode}'. Use 'all' or 'range'.")
+
+    try:
+        with src.open("rb") as in_fh:
+            reader = PdfReader(in_fh)
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                raise ConvertKitError("PDF contains no pages.")
+            if mode == "range":
+                parse_page_ranges((page_range or "").strip(), total_pages)
+    except ConvertKitError:
+        raise
+    except Exception as exc:
+        raise ConvertKitError(f"Failed to validate PDF rotation: {exc}") from exc
+
+
 def rotate_pdf(
     input_path: str | Path,
     angle: int = 90,
@@ -488,14 +492,8 @@ def rotate_pdf(
     progress_cb: ProgressCallback | None = None,
 ) -> PdfOperationResult:
     """Rotate all or selected 1-based pages of a PDF clockwise by 90, 180, or 270 degrees."""
+    validate_pdf_rotation(input_path, angle=angle, mode=mode, page_range=page_range)
     src = _ensure_pdf(input_path)
-    if isinstance(angle, bool) or not isinstance(angle, int) or angle not in _VALID_ROTATE_ANGLES:
-        raise InvalidParameterError(
-            "Rotation angle must be 90, 180, or 270 degrees clockwise."
-        )
-    if mode not in ("all", "range"):
-        raise InvalidParameterError(f"Unknown rotate mode '{mode}'. Use 'all' or 'range'.")
-
     range_spec = (page_range or "").strip()
 
     writer = PdfWriter()
@@ -538,21 +536,23 @@ def rotate_pdf(
                         f"Keeping page {idx + 1}/{total_pages} unchanged...",
                     )
 
-            out_path = unique_output_path(
+            out_path = _publish_pdf_atomically(
+                writer,
                 src,
+                output_dir,
                 suffix=f"_rotated_{angle}",
-                new_ext=".pdf",
-                output_dir=output_dir,
             )
-            with out_path.open("wb") as out_fh:
-                writer.write(out_fh)
 
-        _notify(
-            progress_cb,
-            total_pages,
-            total_pages,
-            f"Rotated {len(target_indices)} page(s) by {angle}°.",
-        )
+        try:
+            _notify(
+                progress_cb,
+                total_pages,
+                total_pages,
+                f"Rotated {len(target_indices)} page(s) by {angle}°.",
+            )
+        except Exception as exc:
+            out_path.unlink(missing_ok=True)
+            raise ConvertKitError("Failed to report PDF rotation completion.") from exc
     except ConvertKitError:
         raise
     except Exception as exc:

@@ -373,3 +373,12 @@ def test_transform_image_registry_batch_and_cli_integration(tmp_path: Path) -> N
     assert len(cli_files) == 1
     with Image.open(cli_files[0]) as out:
         assert out.size == (20, 40)
+
+
+def test_transform_image_rejects_file_as_output_dir(tmp_path: Path) -> None:
+    src = _make_asymmetric_rgba_png(tmp_path / "pic.png")
+    blocker = tmp_path / "not_a_dir.txt"
+    blocker.write_text("file")
+
+    with pytest.raises(InvalidParameterError):
+        transform_image(src, "rotate_90", output_dir=blocker)

@@ -12,7 +12,6 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from pypdf import PdfReader
 
 # Ensure package root is importable when launched directly via script path from Explorer.
 _PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
@@ -40,13 +39,13 @@ from convertkit.core.pdf import (
     rotate_pdf,
     split_pdf,
     validate_pdf_page_removal,
+    validate_pdf_rotation,
 )
 from convertkit.core.registry import get_action
 from convertkit.core.utils import (
     ConvertKitError,
     InvalidParameterError,
     ProgressCallback,
-    parse_page_ranges,
 )
 
 
@@ -84,11 +83,25 @@ def execute_batch_action(
             validate_pdf_page_removal(src, page_range)
 
     if aid == "pdf-rotate" and str(merged_params.get("rotate_mode", "all")) == "range":
+        raw_angle = merged_params.get("angle", 90)
+        if isinstance(raw_angle, (bool, float)):
+            raise InvalidParameterError(
+                "Rotation angle must be 90, 180, or 270 degrees clockwise."
+            )
+        try:
+            angle = int(raw_angle)
+        except (TypeError, ValueError) as exc:
+            raise InvalidParameterError(
+                "Rotation angle must be 90, 180, or 270 degrees clockwise."
+            ) from exc
         range_spec = str(merged_params.get("page_range", "")).strip()
         for src in files:
-            with src.open("rb") as in_fh:
-                reader = PdfReader(in_fh)
-                parse_page_ranges(range_spec, len(reader.pages))
+            validate_pdf_rotation(
+                src,
+                angle=angle,
+                mode="range",
+                page_range=range_spec,
+            )
 
     def _dest_dir(src: Path) -> Path:
         if explicit_out_dir:
@@ -97,15 +110,15 @@ def execute_batch_action(
             return dest
         return resolve_output_dir(src, config)
 
-    if aid == "pdf-remove-pages":
+    if aid in ("pdf-remove-pages", "pdf-rotate"):
         for src in files:
             _dest_dir(src)
 
     outputs: list[Path] = []
     details_list: list[str] = []
 
-    def _rollback_removal_outputs() -> None:
-        if aid == "pdf-remove-pages":
+    def _rollback_outputs() -> None:
+        if aid in ("pdf-remove-pages", "pdf-rotate"):
             for committed_path in outputs:
                 committed_path.unlink(missing_ok=True)
 
@@ -114,7 +127,7 @@ def execute_batch_action(
             try:
                 progress_cb(cur, tot, msg)
             except Exception:
-                _rollback_removal_outputs()
+                _rollback_outputs()
                 raise
 
     if aid == "img-to-pdf":
@@ -242,7 +255,7 @@ def execute_batch_action(
                     progress_cb=sub_cb,
                 )
             except Exception:
-                _rollback_removal_outputs()
+                _rollback_outputs()
                 raise
             outputs.extend(pdf_res.output_paths)
             details_list.append(pdf_res.details)
@@ -261,14 +274,18 @@ def execute_batch_action(
                 ) from exc
             rotate_mode = str(merged_params.get("rotate_mode", "all"))
             page_range = str(merged_params.get("page_range", ""))
-            pdf_res = rotate_pdf(
-                src,
-                angle=angle,
-                mode=rotate_mode,  # type: ignore[arg-type]
-                page_range=page_range,
-                output_dir=out_dir,
-                progress_cb=sub_cb,
-            )
+            try:
+                pdf_res = rotate_pdf(
+                    src,
+                    angle=angle,
+                    mode=rotate_mode,  # type: ignore[arg-type]
+                    page_range=page_range,
+                    output_dir=out_dir,
+                    progress_cb=sub_cb,
+                )
+            except Exception:
+                _rollback_outputs()
+                raise
             outputs.extend(pdf_res.output_paths)
             details_list.append(pdf_res.details)
 
