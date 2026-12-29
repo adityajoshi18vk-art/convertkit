@@ -15,6 +15,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install lint & type-check tools
+        run: python -m pip install --upgrade pip ruff mypy
+
+      - name: Ruff lint check
+        run: ruff check convertkit tests
+
+      - name: Ruff format check (advisory)
+        continue-on-error: true
+        run: ruff format --check --diff convertkit tests
+
+      - name: Mypy type check (core, advisory)
+        continue-on-error: true
+        run: mypy convertkit/core
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install security tools
+        run: python -m pip install --upgrade pip bandit pip-audit
+
+      - name: Bandit static security scan
+        run: bandit -r convertkit -ll -ii
+
+      - name: Dependency CVE audit (advisory)
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: windows-latest
@@ -40,17 +92,51 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Install pytest-cov
+        if: matrix.python-version == '3.13'
+        run: pip install pytest-cov
+
       - name: Check Python syntax
         run: python -m compileall -q convertkit tests
 
+      - name: Smoke-test module imports
+        run: python -c "import convertkit.cli, convertkit.gui.main_window, convertkit.gui.dialogs, convertkit.shell.install_menu, convertkit.core.updater"
+
+      - name: Smoke-test CLI commands
+        shell: pwsh
+        run: |
+          python -m convertkit --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m convertkit.shell.install_menu status
+
       - name: Run tests
+        if: matrix.python-version != '3.13'
         run: pytest -v
 
+      - name: Run tests with coverage
+        if: matrix.python-version == '3.13'
+        shell: pwsh
+        run: |
+          pytest -v --cov=convertkit --cov-report=term-missing --cov-report=xml:coverage.xml | Tee-Object -Variable test_out
+          $summary = ($test_out | Select-String -Pattern "Name\s+Stmts|TOTAL\s+|convertkit[\\/]|---").Line -join "`n"
+          if ($summary) {
+            "### Coverage Summary`n``````text`n$summary`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload coverage artifact
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 7
+          if-no-files-found: warn
+
   build:
-    name: Build executable (PyInstaller)
+    name: Build Executable & Installer
     runs-on: windows-latest
-    timeout-minutes: 20
-    needs: test
+    timeout-minutes: 25
+    needs: [lint, test]
 
     steps:
       - name: Check out repository
@@ -68,7 +154,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Build with PyInstaller
+      - name: Build executable with PyInstaller
         shell: pwsh
         run: |
           pyinstaller `
@@ -88,7 +174,40 @@ jobs:
       - name: Verify executable output
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist\ConvertKit\ConvertKit.exe")) {
-            throw "Expected build artifact dist\ConvertKit\ConvertKit.exe was not created."
+          $exe = "dist\ConvertKit\ConvertKit.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected build artifact $exe was not created."
           }
-          Get-Item "dist\ConvertKit\ConvertKit.exe" | Select-Object FullName, Length
+          $item = Get-Item $exe
+          if ($item.Length -le 0) {
+            throw "Build artifact $exe is empty."
+          }
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes)"
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $Version = (python -c "import convertkit; print(convertkit.__version__)").Trim()
+          $Iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $Iscc)) {
+            Write-Host "Installing Inno Setup 6..."
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $Iscc)) {
+            throw "Inno Setup 6 ISCC.exe not found at '$Iscc'."
+          }
+          & $Iscc "/DMyAppVersion=$Version" "installer.iss"
+          $installer = "dist_installer\ConvertKit-Setup-$Version.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Expected installer $installer was not created."
+          }
+          $item = Get-Item $installer
+          Write-Host "Built installer $($item.FullName) ($($item.Length) bytes)"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: convertkit-installer
+          path: dist_installer\ConvertKit-Setup-*.exe
+          retention-days: 7
+          if-no-files-found: error
