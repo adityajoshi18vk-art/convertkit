@@ -1,0 +1,43 @@
+[project]
+name = "convertkit"
+version = "1.0.0"
+description = "Offline Windows file converter with File Explorer integration."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["convertkit", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "C4", "PIE"]
+ignore = [
+    "E402", # cli.py adjusts sys.path before importing convertkit modules
+    "E501", # handled by formatter / existing long UI strings
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+
+[tool.coverage.run]
+source = ["convertkit"]
+omit = ["convertkit/__main__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+precision = 1
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
