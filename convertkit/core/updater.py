@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,13 @@ def is_newer_version(remote_version: str, current_version: str = __version__) ->
     return r + (0,) * (max_len - len(r)) > c + (0,) * (max_len - len(c))
 
 
+def _validate_https_url(url: str) -> None:
+    """Ensure update URLs strictly use HTTPS with a non-empty host."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError("Refusing insecure non-HTTPS update URL.")
+
+
 def check_for_update(
     manifest_url: str = DEFAULT_UPDATE_MANIFEST_URL,
     timeout_sec: float = 5.0,
@@ -59,12 +67,15 @@ def check_for_update(
             "convertkit/core/updater.py with your GitHub repository before checking for updates."
         )
 
+    _validate_https_url(manifest_url)
+
     req = urllib.request.Request(
         manifest_url,
         headers={"User-Agent": f"ConvertKit/{__version__}"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        # Scheme and host are validated as HTTPS via _validate_https_url() above.
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # nosec B310
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise RuntimeError(f"Could not check for updates: {exc}") from exc
@@ -79,8 +90,7 @@ def check_for_update(
             "Update manifest is missing required fields (version, installer_url, sha256)."
         )
 
-    if not installer_url.startswith("https://"):
-        raise RuntimeError("Refusing insecure non-HTTPS update URL.")
+    _validate_https_url(installer_url)
 
     if not is_newer_version(version):
         return None
@@ -102,6 +112,8 @@ def download_and_verify_installer(
     update_dir.mkdir(parents=True, exist_ok=True)
     target_path = update_dir / f"ConvertKit-Setup-{info.version}.exe"
 
+    _validate_https_url(info.installer_url)
+
     req = urllib.request.Request(
         info.installer_url,
         headers={"User-Agent": f"ConvertKit/{__version__}"},
@@ -109,7 +121,8 @@ def download_and_verify_installer(
     hasher = hashlib.sha256()
 
     try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp, target_path.open("wb") as fh:
+        # Scheme and host are validated as HTTPS via _validate_https_url() above.
+        with urllib.request.urlopen(req, timeout=30.0) as resp, target_path.open("wb") as fh:  # nosec B310
             total = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0
             while True:
