@@ -56,6 +56,17 @@ def _validate_https_url(url: str) -> None:
         raise RuntimeError("Refusing insecure non-HTTPS update URL.")
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Apply the HTTPS policy before following a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_UPDATE_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+
+
 def check_for_update(
     manifest_url: str = DEFAULT_UPDATE_MANIFEST_URL,
     timeout_sec: float = 5.0,
@@ -74,8 +85,7 @@ def check_for_update(
         headers={"User-Agent": f"ConvertKit/{__version__}"},
     )
     try:
-        # Scheme and host are validated as HTTPS via _validate_https_url() above.
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # nosec B310
+        with _UPDATE_OPENER.open(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise RuntimeError(f"Could not check for updates: {exc}") from exc
@@ -121,8 +131,7 @@ def download_and_verify_installer(
     hasher = hashlib.sha256()
 
     try:
-        # Scheme and host are validated as HTTPS via _validate_https_url() above.
-        with urllib.request.urlopen(req, timeout=30.0) as resp, target_path.open("wb") as fh:  # nosec B310
+        with _UPDATE_OPENER.open(req, timeout=30.0) as resp, target_path.open("wb") as fh:
             total = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0
             while True:

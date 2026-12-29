@@ -106,6 +106,7 @@ jobs:
         shell: pwsh
         run: |
           python -m convertkit --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m convertkit.shell.install_menu status
 
       - name: Run tests
