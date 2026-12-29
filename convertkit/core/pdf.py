@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
 import os
@@ -343,6 +344,7 @@ def _publish_pdf_atomically(
             delete=False,
         )
         temp_path = Path(temp_handle.name)
+        linked = False
         try:
             with temp_handle:
                 writer.write(temp_handle)
@@ -351,6 +353,7 @@ def _publish_pdf_atomically(
 
             try:
                 os.link(temp_path, candidate)
+                linked = True
             except FileExistsError:
                 temp_path.unlink(missing_ok=True)
                 candidate = unique_output_path(
@@ -364,7 +367,11 @@ def _publish_pdf_atomically(
             temp_path.unlink(missing_ok=True)
             return candidate
         except Exception:
-            temp_path.unlink(missing_ok=True)
+            if linked:
+                with suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
             raise
 
 

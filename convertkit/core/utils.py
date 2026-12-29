@@ -54,13 +54,13 @@ def unique_output_path(
 
     stem = src.stem
     candidate = target_dir / f"{stem}{suffix}{ext}"
-    if not candidate.exists():
+    if not (candidate.exists() or candidate.is_symlink()):
         return candidate
 
     counter = 1
     while True:
         candidate = target_dir / f"{stem}{suffix}_{counter}{ext}"
-        if not candidate.exists():
+        if not (candidate.exists() or candidate.is_symlink()):
             return candidate
         counter += 1
 

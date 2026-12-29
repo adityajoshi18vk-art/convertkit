@@ -120,7 +120,10 @@ def execute_batch_action(
     def _rollback_outputs() -> None:
         if aid in ("pdf-remove-pages", "pdf-rotate"):
             for committed_path in outputs:
-                committed_path.unlink(missing_ok=True)
+                try:
+                    committed_path.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
     def _emit(cur: int, tot: int, msg: str) -> None:
         if progress_cb is not None:
