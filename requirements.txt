@@ -1,7 +1,7 @@
 Pillow>=10.4.0
 pillow-heif>=0.18.0
 PyMuPDF>=1.24.9
-pypdf>=4.3.1
+pypdf>=7.4.2
 img2pdf>=0.5.1
 pdf2docx>=0.5.8
 python-pptx>=1.0.2
