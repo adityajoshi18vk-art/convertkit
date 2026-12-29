@@ -125,7 +125,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: matrix.python-version == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml
           path: coverage.xml
@@ -205,7 +205,7 @@ jobs:
           Write-Host "Built installer $($item.FullName) ($($item.Length) bytes)"
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: convertkit-installer
           path: dist_installer\ConvertKit-Setup-*.exe
