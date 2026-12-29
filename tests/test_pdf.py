@@ -11,7 +11,7 @@ import fitz  # PyMuPDF
 import pytest
 from PIL import Image
 from pptx import Presentation
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 
 from convertkit.config import AppConfig
 from convertkit.cli import _needs_interactive_input, execute_batch_action, main as cli_main
@@ -32,6 +32,7 @@ from convertkit.core.utils import (
     InvalidParameterError,
     UnsupportedFormatError,
     parse_page_ranges,
+    unique_output_path,
 )
 
 
@@ -564,3 +565,138 @@ def test_remove_pdf_pages_batch_final_progress_failure_rolls_back(tmp_path: Path
         )
 
     assert not any(out_dir.glob("*.pdf"))
+
+
+def test_rotate_pdf_batch_prevalidation_wraps_missing_corrupt_and_encrypted(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    missing = tmp_path / "missing.pdf"
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"not a pdf")
+    encrypted = tmp_path / "encrypted.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt("secret")
+    with encrypted.open("wb") as fh:
+        writer.write(fh)
+
+    for bad_pdf in (missing, corrupt, encrypted):
+        with pytest.raises((ConvertKitError, FileNotFoundError)) as exc_info:
+            execute_batch_action(
+                "pdf-rotate",
+                [bad_pdf],
+                {"angle": 90, "rotate_mode": "range", "page_range": "1", "output_dir": str(out_dir)},
+                AppConfig(),
+            )
+        assert isinstance(exc_info.value, (FileNotFoundError if bad_pdf == missing else ConvertKitError))
+
+
+def test_rotate_pdf_batch_rolls_back_on_mid_batch_and_final_callback_failure(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "valid.pdf", ["P1", "P2", "P3"])
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"not a pdf")
+    out_dir = tmp_path / "out"
+
+    with pytest.raises(ConvertKitError):
+        execute_batch_action(
+            "pdf-rotate",
+            [src, corrupt],
+            {"angle": 90, "rotate_mode": "all", "output_dir": str(out_dir)},
+            AppConfig(),
+        )
+    assert not any(out_dir.glob("*.pdf"))
+
+    def fail_final(_current: int, _total: int, message: str) -> None:
+        if message.startswith("Finished"):
+            raise RuntimeError("rotate callback failed")
+
+    with pytest.raises(RuntimeError):
+        execute_batch_action(
+            "pdf-rotate",
+            [src],
+            {"angle": 90, "rotate_mode": "all", "output_dir": str(out_dir)},
+            AppConfig(),
+            progress_cb=fail_final,
+        )
+    assert not any(out_dir.glob("*.pdf"))
+
+
+def test_rotate_and_remove_pdf_accept_whitespace_around_dash(tmp_path: Path) -> None:
+    src = _create_sample_pdf(tmp_path / "ws.pdf", ["P1", "P2", "P3", "P4"])
+    out_dir = tmp_path / "out"
+
+    rot_res = rotate_pdf(src, angle=90, mode="range", page_range="1 - 2", output_dir=out_dir)
+    rot_angles = [int(p.rotation or 0) for p in PdfReader(str(rot_res.output_paths[0])).pages]
+    assert rot_angles == [90, 90, 0, 0]
+
+    rem_res = remove_pdf_pages(src, page_range="1 - 2", output_dir=out_dir)
+    assert len(PdfReader(str(rem_res.output_paths[0])).pages) == 2
+
+
+def test_rotate_batch_rollback_continues_after_unlink_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _create_sample_pdf(tmp_path / "first.pdf", ["P1"])
+    second = _create_sample_pdf(tmp_path / "second.pdf", ["P1"])
+    out_dir = tmp_path / "out"
+    blocked = out_dir / "first_rotated_90.pdf"
+    callback_error = RuntimeError("batch callback failed")
+    original_unlink = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == blocked:
+            raise PermissionError("output is locked")
+        original_unlink(path, missing_ok=missing_ok)
+
+    def fail_final(_current: int, _total: int, message: str) -> None:
+        if message.startswith("Finished"):
+            raise callback_error
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(RuntimeError) as exc_info:
+        execute_batch_action(
+            "pdf-rotate",
+            [first, second],
+            {"angle": 90, "output_dir": str(out_dir)},
+            AppConfig(),
+            progress_cb=fail_final,
+        )
+
+    assert exc_info.value is callback_error
+    assert list(out_dir.iterdir()) == [blocked]
+
+
+def test_unique_output_path_skips_dangling_symlinks(tmp_path: Path) -> None:
+    source = tmp_path / "sample.pdf"
+    missing = tmp_path / "missing.pdf"
+    try:
+        (tmp_path / "sample_rotated.pdf").symlink_to(missing)
+        (tmp_path / "sample_rotated_1.pdf").symlink_to(missing)
+    except (NotImplementedError, PermissionError):
+        pytest.skip("Creating symlinks requires platform support and permission")
+
+    assert unique_output_path(source, suffix="_rotated") == tmp_path / "sample_rotated_2.pdf"
+
+
+def test_rotate_pdf_removes_published_file_on_temp_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _create_sample_pdf(tmp_path / "sample.pdf", ["P1"])
+    out_dir = tmp_path / "out"
+    cleanup_error = PermissionError("temporary file is locked")
+    original_unlink = Path.unlink
+    temp_unlinks = 0
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        nonlocal temp_unlinks
+        if path.parent == out_dir and path.suffix == ".tmp":
+            temp_unlinks += 1
+            if temp_unlinks == 1:
+                raise cleanup_error
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(ConvertKitError) as exc_info:
+        rotate_pdf(source, output_dir=out_dir)
+
+    assert exc_info.value.__cause__ is cleanup_error
+    assert not list(out_dir.iterdir())

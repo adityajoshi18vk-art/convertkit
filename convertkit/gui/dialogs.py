@@ -537,7 +537,8 @@ class RemovePdfPagesDialog(QDialog):
         layout = QVBoxLayout(self)
         if first_pdf is not None and first_pdf.exists():
             try:
-                page_count = len(PdfReader(str(first_pdf)).pages)
+                with first_pdf.open("rb") as in_fh:
+                    page_count = len(PdfReader(in_fh).pages)
                 label_text = f"File: {first_pdf.name} ({page_count} page(s))"
                 if self._file_count > 1:
                     label_text += f"  (+{self._file_count - 1} more)"
@@ -669,7 +670,8 @@ class RotatePdfDialog(QDialog):
 
         if first_pdf is not None and first_pdf.exists():
             try:
-                self._page_count = len(PdfReader(str(first_pdf)).pages)
+                with first_pdf.open("rb") as in_fh:
+                    self._page_count = len(PdfReader(in_fh).pages)
                 label_text = f"File: {first_pdf.name} ({self._page_count} page(s))"
                 if self._file_count > 1:
                     label_text += f"  (+{self._file_count - 1} more)"

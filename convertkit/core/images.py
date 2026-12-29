@@ -497,6 +497,11 @@ def transform_image(
     if "icc_profile" in img.info and "icc_profile" not in transformed.info:
         transformed.info["icc_profile"] = img.info["icc_profile"]
 
+    if output_dir is not None and Path(output_dir).is_file():
+        raise InvalidParameterError(
+            f"Output path is a file, expected a folder: {output_dir}"
+        )
+
     pillow_format, out_ext = _infer_output_format(src)
     out_path = unique_output_path(src, suffix=suffix, new_ext=out_ext, output_dir=output_dir)
 
